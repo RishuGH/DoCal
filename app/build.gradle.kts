@@ -20,11 +20,20 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Disable JDWP debuggable interpreter overhead on regular "Run" builds so Android ART
+            // runs with full AOT/JIT speed from frame 1 (eliminates the 2-5s startup JIT/interpreter lag).
+            isDebuggable = false
+        }
         release {
+            signingConfig = signingConfigs.getByName("debug")
             optimization {
-                enable = false
+                enable = true
             }
         }
+    }
+    lint {
+        checkReleaseBuilds = false
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11

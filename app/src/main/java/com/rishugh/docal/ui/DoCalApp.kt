@@ -130,6 +130,54 @@ private val HOUR_LABELS = Array(24) { h ->
     }
 }
 
+private val Shape6  = RoundedCornerShape(6.dp)
+private val Shape8  = RoundedCornerShape(8.dp)
+private val Shape10 = RoundedCornerShape(10.dp)
+private val Shape12 = RoundedCornerShape(12.dp)
+private val Shape18 = RoundedCornerShape(18.dp)
+private val ShapeDrawer = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+private val ShapeSheet  = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+
+private val HourLabelTextStyle = TextStyle(
+    fontSize = 9.5.sp,
+    fontWeight = FontWeight.Medium,
+    color = TextMuted
+)
+
+private val DayNameStyleNormal = TextStyle(
+    fontSize = 10.sp,
+    lineHeight = 12.sp,
+    fontWeight = FontWeight.SemiBold,
+    color = TextSecondary,
+    textAlign = TextAlign.Center,
+    platformStyle = PlatformTextStyle(includeFontPadding = false)
+)
+
+private val DayNameStyleToday = DayNameStyleNormal.copy(
+    fontWeight = FontWeight.Bold,
+    color = BrandPrimary
+)
+
+private val DayNumStyleNormal = TextStyle(
+    fontSize = 13.sp,
+    lineHeight = 13.sp,
+    fontWeight = FontWeight.SemiBold,
+    color = TextPrimary,
+    textAlign = TextAlign.Center,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both
+    )
+)
+
+private val DayNumStyleToday = DayNumStyleNormal.copy(
+    fontWeight = FontWeight.Bold,
+    color = Color.White
+)
+
+private val GridDashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
+
 private val PALETTE = listOf(
     0xFF4F46E5L, // Indigo
     0xFF0EA5E9L, // Sky Blue
@@ -807,44 +855,48 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                         )
                     }
 
-                    // Right-side Taskbar / Drawer
-                    TaskDrawerPanel(
-                        tasks          = tasks,
-                        dragState      = drag,
-                        onCloseDrawer  = {
-                            dismissKeyboard()
-                            viewModel.closeDrawer()
-                        },
-                        onAddTaskModal = {
-                            dismissKeyboard()
-                            activeSheetTask = Task(title = "", color = PALETTE.first())
-                            activeSheetOccurrenceDate = null
-                        },
-                        onQuickAddTask = { title ->
-                            viewModel.addTask(title = title, color = PALETTE.random())
-                        },
-                        onDeleteTask   = viewModel::deleteTask,
-                        onTaskTap      = {
-                            dismissKeyboard()
-                            activeSheetTask = it
-                            activeSheetOccurrenceDate = it.date
-                        },
-                        onToggle       = viewModel::toggleTaskComplete,
-                        onItemBounds   = { id, rect -> itemBoundsMap[id] = rect },
-                        onMoveStart    = { task, pos ->
-                            dismissKeyboard()
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val halfChipPx = with(density) { (HOUR_HEIGHT * task.durationMinutes / 120f).toPx() }
-                            onMoveStart(task, pos, halfChipPx, true, 0)
-                        },
-                        onDragDelta    = onDragDelta,
-                        onDragEnd      = onDragEnd,
-                        modifier       = Modifier
-                            .align(Alignment.CenterEnd)
-                            .graphicsLayer {
-                                translationX = (1f - drawerProgress) * drawerSlidePx
-                            }
-                    )
+                    // Right-side Taskbar / Drawer — composed lazily ONLY when visible, animating,
+                    // or while a task is actively being dragged out of the drawer (so the card's
+                    // pointerInput coroutine never gets cancelled when the drawer closes mid-drag!).
+                    if (isDrawerOpen || drawerProgress > 0.001f || drag?.fromDrawer == true) {
+                        TaskDrawerPanel(
+                            tasks          = tasks,
+                            dragState      = drag,
+                            onCloseDrawer  = {
+                                dismissKeyboard()
+                                viewModel.closeDrawer()
+                            },
+                            onAddTaskModal = {
+                                dismissKeyboard()
+                                activeSheetTask = Task(title = "", color = PALETTE.first())
+                                activeSheetOccurrenceDate = null
+                            },
+                            onQuickAddTask = { title ->
+                                viewModel.addTask(title = title, color = PALETTE.random())
+                            },
+                            onDeleteTask   = viewModel::deleteTask,
+                            onTaskTap      = {
+                                dismissKeyboard()
+                                activeSheetTask = it
+                                activeSheetOccurrenceDate = it.date
+                            },
+                            onToggle       = viewModel::toggleTaskComplete,
+                            onItemBounds   = { id, rect -> itemBoundsMap[id] = rect },
+                            onMoveStart    = { task, pos ->
+                                dismissKeyboard()
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val halfChipPx = with(density) { (HOUR_HEIGHT * task.durationMinutes / 120f).toPx() }
+                                onMoveStart(task, pos, halfChipPx, true, 0)
+                            },
+                            onDragDelta    = onDragDelta,
+                            onDragEnd      = onDragEnd,
+                            modifier       = Modifier
+                                .align(Alignment.CenterEnd)
+                                .graphicsLayer {
+                                    translationX = (1f - drawerProgress) * drawerSlidePx
+                                }
+                        )
+                    }
                 }
             }
 
@@ -1177,25 +1229,30 @@ internal fun CalendarWeeklyView(
 
     // Pre-measure the 23 hour labels ONCE so the grid has ZERO Text composables!
     val textMeasurer = rememberTextMeasurer()
-    val hourTextStyle = remember {
-        TextStyle(
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = TextMuted
-        )
-    }
     val measuredHourLabels = remember(textMeasurer) {
         Array(24) { h ->
-            if (h == 0) null else textMeasurer.measure(HOUR_LABELS[h], hourTextStyle)
+            if (h == 0) null else textMeasurer.measure(HOUR_LABELS[h], HourLabelTextStyle)
         }
     }
 
     // Keep the currently dragged task in rangeTasks even when the render window shifts
     // so its CalendarEventChip (and its active pointerInput gesture!) never unmounts mid-drag!
-    // Repeating tasks are expanded into virtual occurrences for every date in the rendered strip.
-    val weekTasks = remember(tasks, renderStart, renderDays, dragState?.task?.id, dragState?.task?.date) {
+    // Repeating tasks are expanded ONLY across the visible day window [windowStart..windowEnd]
+    // instead of all 28 days, keeping startup and scrolling fast.
+    val visibleStartDate = remember(renderStart, windowStart) {
+        renderStart.plusDays((windowStart - 1).coerceAtLeast(0).toLong())
+    }
+    val visibleEndDate = remember(renderStart, windowEnd, renderDays) {
+        renderStart.plusDays(windowEnd.coerceAtMost(renderDays - 1).toLong())
+    }
+    val weekTasks = remember(
+        tasks,
+        visibleStartDate,
+        visibleEndDate,
+        dragState?.task?.id,
+        dragState?.task?.date
+    ) {
         val dragged = dragState?.task
-        val expandFrom = renderStart.minusDays(1)
         buildList {
             tasks.forEach { task ->
                 val anchor = task.date
@@ -1208,9 +1265,9 @@ internal fun CalendarWeeklyView(
                 val dates = if (task.repeat.isRepeating) {
                     val inRange = task.repeat.occurrenceDates(
                         anchor = anchor,
-                        rangeStart = expandFrom,
-                        rangeEnd = renderEnd,
-                        excluded = task.excludedDates.toSet(),
+                        rangeStart = visibleStartDate,
+                        rangeEnd = visibleEndDate,
+                        excluded = if (task.excludedDates.isEmpty()) emptySet() else task.excludedDates.toSet(),
                         until = task.repeatUntil
                     )
                     // Keep the occurrence being dragged composed even if the strip scrolls past it.
@@ -1221,7 +1278,13 @@ internal fun CalendarWeeklyView(
                         inRange
                     }
                 } else {
-                    listOf(anchor)
+                    if (!anchor.isBefore(visibleStartDate) && !anchor.isAfter(visibleEndDate)) {
+                        listOf(anchor)
+                    } else if (isBeingDraggedFromCalendar) {
+                        listOf(anchor)
+                    } else {
+                        emptyList()
+                    }
                 }
 
                 var addedAny = false
@@ -1233,8 +1296,8 @@ internal fun CalendarWeeklyView(
                     }
                     val start = date.atTime(task.time ?: LocalTime.MIDNIGHT)
                     val end = start.plusMinutes(task.durationMinutes.coerceAtLeast(15).toLong())
-                    val overlapsRange = end.isAfter(renderStart.atStartOfDay()) &&
-                        start.isBefore(renderEnd.plusDays(1).atStartOfDay())
+                    val overlapsRange = end.isAfter(visibleStartDate.atStartOfDay()) &&
+                        start.isBefore(visibleEndDate.plusDays(1).atStartOfDay())
                     val isDraggedOccurrence = dragged?.id == task.id && dragged.date == date
                     if (overlapsRange || isDraggedOccurrence) {
                         add(occurrence)
@@ -1379,11 +1442,12 @@ internal fun CalendarWeeklyView(
                 Row(
                     Modifier
                         .wrapContentWidth(Alignment.Start, unbounded = true)
-                        .width(dayWidth * renderDays)
+                        .width(dayWidth * (windowEnd - windowStart))
                         .fillMaxHeight()
-                        .offset { IntOffset((-gridOffsetPx()).roundToInt(), 0) }
+                        .graphicsLayer {
+                            translationX = windowStart * dayWidthPx - gridOffsetPx()
+                        }
                 ) {
-                    Spacer(Modifier.width(dayWidth * windowStart))
                     for (i in windowStart until windowEnd) {
                         val date = renderStart.plusDays(i.toLong())
                         val isToday = date == today
@@ -1399,14 +1463,7 @@ internal fun CalendarWeeklyView(
                         ) {
                             Text(
                                 text = date.dayOfWeek.name.take(3),
-                                style = TextStyle(
-                                    fontSize = 10.sp,
-                                    lineHeight = 12.sp,
-                                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.SemiBold,
-                                    color = if (isToday) BrandPrimary else TextSecondary,
-                                    textAlign = TextAlign.Center,
-                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
-                                )
+                                style = if (isToday) DayNameStyleToday else DayNameStyleNormal
                             )
                             Spacer(Modifier.height(3.dp))
                             Box(
@@ -1420,18 +1477,7 @@ internal fun CalendarWeeklyView(
                             ) {
                                 Text(
                                     text = date.dayOfMonth.toString(),
-                                    style = TextStyle(
-                                        fontSize = 13.sp,
-                                        lineHeight = 13.sp,
-                                        fontWeight = if (isToday) FontWeight.Bold else FontWeight.SemiBold,
-                                        color = if (isToday) Color.White else TextPrimary,
-                                        textAlign = TextAlign.Center,
-                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                        lineHeightStyle = LineHeightStyle(
-                                            alignment = LineHeightStyle.Alignment.Center,
-                                            trim = LineHeightStyle.Trim.Both
-                                        )
-                                    )
+                                    style = if (isToday) DayNumStyleToday else DayNumStyleNormal
                                 )
                             }
                         }
@@ -1453,23 +1499,26 @@ internal fun CalendarWeeklyView(
                     .height(HOUR_HEIGHT * 24)
                     .background(CardWhite)
             ) {
-                // Left Time Gutter drawn with a SINGLE Canvas (0 Text composables!)
-                Canvas(
+                // Left Time Gutter drawn directly via drawBehind (zero extra layout node)
+                Spacer(
                     Modifier
                         .width(TIME_COL_WIDTH)
                         .fillMaxHeight()
-                ) {
-                    val dh = size.height / 24f
-                    val endPad = 5.dp.toPx()
-                    for (h in 1..23) {
-                        val layoutResult = measuredHourLabels[h] ?: continue
-                        val x = size.width - layoutResult.size.width - endPad
-                        val y = h * dh - layoutResult.size.height / 2f
-                        drawText(layoutResult, topLeft = Offset(x, y))
-                    }
-                }
+                        .drawBehind {
+                            val dh = size.height / 24f
+                            val endPad = 5.dp.toPx()
+                            for (h in 1..23) {
+                                val layoutResult = measuredHourLabels[h] ?: continue
+                                val x = size.width - layoutResult.size.width - endPad
+                                val y = h * dh - layoutResult.size.height / 2f
+                                drawText(layoutResult, topLeft = Offset(x, y))
+                            }
+                        }
+                )
 
                 // Right Clipped Viewport containing the Free-Scrolling Day Grid + Scheduled Events
+                val todayIdx = ChronoUnit.DAYS.between(renderStart, today).toInt()
+                val nowTime = remember { LocalTime.now() }
                 Box(
                     Modifier
                         .weight(1f)
@@ -1481,45 +1530,71 @@ internal fun CalendarWeeklyView(
                             .wrapContentWidth(Alignment.Start, unbounded = true)
                             .width(dayWidth * renderDays)
                             .fillMaxHeight()
-                            .offset { IntOffset((-gridOffsetPx()).roundToInt(), 0) }
+                            .graphicsLayer {
+                                translationX = -gridOffsetPx()
+                            }
+                            .drawBehind {
+                                val dh = size.height / 24f
+                                val dw = size.width / renderDays
+                                // Cull drawing strictly to the visible day window
+                                val startX = (windowStart * dw).coerceAtLeast(0f)
+                                val endX = (windowEnd * dw).coerceAtMost(size.width)
+
+                                if (todayIdx in windowStart until windowEnd) {
+                                    drawRect(
+                                        color = BrandLight.copy(alpha = 0.22f),
+                                        topLeft = Offset(todayIdx * dw, 0f),
+                                        size = Size(dw, size.height)
+                                    )
+                                }
+
+                                drawLine(GridLineColor, Offset(0f, 0f), Offset(0f, size.height), 1.5f)
+
+                                val halfGridColor = GridLineColor.copy(alpha = 0.65f)
+                                for (i in 0..23) {
+                                    if (i > 0) {
+                                        drawLine(GridLineColor, Offset(startX, i * dh), Offset(endX, i * dh), 1.2f)
+                                    }
+                                    val y = (i + 0.5f) * dh
+                                    drawLine(
+                                        halfGridColor,
+                                        Offset(startX, y),
+                                        Offset(endX, y),
+                                        1f,
+                                        pathEffect = GridDashEffect
+                                    )
+                                }
+                                val firstCol = windowStart.coerceAtLeast(1)
+                                val lastCol = windowEnd.coerceAtMost(renderDays - 1)
+                                for (i in firstCol..lastCol) {
+                                    drawLine(GridLineColor, Offset(i * dw, 0f), Offset(i * dw, size.height), 1.2f)
+                                }
+
+                                if (todayIdx in windowStart until windowEnd) {
+                                    val nowY = (nowTime.hour + nowTime.minute / 60f) * dh
+                                    val todayX = todayIdx * dw
+                                    drawLine(
+                                        color = DangerRed,
+                                        start = Offset(todayX, nowY),
+                                        end = Offset(todayX + dw, nowY),
+                                        strokeWidth = 2.dp.toPx()
+                                    )
+                                    drawCircle(
+                                        color = Color.White,
+                                        radius = 4.5.dp.toPx(),
+                                        center = Offset(todayX, nowY)
+                                    )
+                                    drawCircle(
+                                        color = DangerRed,
+                                        radius = 3.5.dp.toPx(),
+                                        center = Offset(todayX, nowY)
+                                    )
+                                }
+                            }
                             .pointerInput(Unit) {
                                 detectTapGestures(onTap = { onEmptyTap() })
                             }
                     ) {
-                        val todayIdx = ChronoUnit.DAYS.between(renderStart, today).toInt()
-                        val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f)) }
-
-                        Canvas(Modifier.fillMaxSize()) {
-                            val dh = size.height / 24f
-                            val dw = size.width / renderDays
-
-                            if (todayIdx in 0 until renderDays) {
-                                drawRect(
-                                    color = BrandLight.copy(alpha = 0.22f),
-                                    topLeft = Offset(todayIdx * dw, 0f),
-                                    size = androidx.compose.ui.geometry.Size(dw, size.height)
-                                )
-                            }
-
-                            drawLine(GridLineColor, Offset(0f, 0f), Offset(0f, size.height), 1.5f)
-
-                            for (i in 0..23) {
-                                if (i > 0) {
-                                    drawLine(GridLineColor, Offset(0f, i * dh), Offset(size.width, i * dh), 1.2f)
-                                }
-                                val y = (i + 0.5f) * dh
-                                drawLine(
-                                    GridLineColor.copy(alpha = 0.65f),
-                                    Offset(0f, y),
-                                    Offset(size.width, y),
-                                    1f,
-                                    pathEffect = dashEffect
-                                )
-                            }
-                            for (i in 1 until renderDays) {
-                                drawLine(GridLineColor, Offset(i * dw, 0f), Offset(i * dw, size.height), 1.2f)
-                            }
-                        }
 
                         // ── Group Scheduled Events into Time-Block Clusters ─
                         // All overlapping tasks (2, 3, 4, ... N) are stacked visually side-by-side!
@@ -1612,10 +1687,10 @@ internal fun CalendarWeeklyView(
                             }
                         }
 
-                        // Build overlapping clusters per day, then order each cluster's columns strictly by originalIndex!
-                        val clusterMetaMap = remember(positionedList) {
+                        // Build overlapping clusters ONLY for the visible day window, then order each cluster's columns strictly by originalIndex!
+                        val clusterMetaMap = remember(positionedList, windowStart, windowEnd) {
                             val map = HashMap<String, ChipClusterMeta>(positionedList.size)
-                            for (day in 0 until renderDays) {
+                            for (day in windowStart until windowEnd) {
                                 val dayItems = positionedList
                                     .filter { it.dayOff == day && !it.isMovingThis }
                                     .sortedBy { it.clusterStartMin }
@@ -1684,7 +1759,6 @@ internal fun CalendarWeeklyView(
                                 } else {
                                     dayWidth * pt.dayOff + 1.5.dp + (colW + gap) * idxInCluster
                                 }
-                                val chipAlpha = if (pt.isMovingThis) 0f else 1f
                                 val chipZ = when {
                                     pt.isThisDragging -> 30f
                                     showHandles -> 18f
@@ -1703,7 +1777,7 @@ internal fun CalendarWeeklyView(
                                     isBeingResized = pt.isThisDragging && (dragState?.mode == DragMode.RESIZE_TOP || dragState?.mode == DragMode.RESIZE_BOTTOM),
                                     isContinuation = pt.isContinuation,
                                     modifier       = Modifier
-                                        .alpha(chipAlpha)
+                                        .then(if (pt.isMovingThis) Modifier.alpha(0f) else Modifier)
                                         .zIndex(chipZ)
                                         .absoluteOffset(x = xOffset, y = yDp),
                                     onTap          = { onTaskTap(pt.task, pt.occurrenceDate) },
@@ -1790,7 +1864,7 @@ internal fun CalendarWeeklyView(
                                             fontWeight = FontWeight.Medium,
                                             color = TextSecondary.copy(alpha = 0.8f),
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            overflow = TextOverflow.Clip
                                         )
                                     }
                                 }
@@ -1848,7 +1922,7 @@ internal fun CalendarWeeklyView(
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = TextPrimary,
                                                 maxLines = if (hDp > 40.dp) 2 else 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                                overflow = TextOverflow.Clip,
                                                 lineHeight = 11.5.sp
                                             )
                                             if (hDp > 28.dp) {
@@ -1869,29 +1943,6 @@ internal fun CalendarWeeklyView(
                                     }
                                 }
                             }
-                        }
-
-                        // ── Current-time red line ───────────────────────────
-                        if (todayIdx in 0 until renderDays) {
-                            val now = LocalTime.now()
-                            val yFrac = now.hour + now.minute / 60f
-                            val yDp   = HOUR_HEIGHT * yFrac
-                            Box(
-                                Modifier
-                                    .zIndex(14f)
-                                    .absoluteOffset(x = dayWidth * todayIdx - 3.5.dp, y = yDp - 4.dp)
-                                    .size(8.dp)
-                                    .background(DangerRed, CircleShape)
-                                    .border(1.dp, Color.White, CircleShape)
-                            )
-                            Box(
-                                Modifier
-                                    .zIndex(13f)
-                                    .absoluteOffset(x = dayWidth * todayIdx, y = yDp - 1.dp)
-                                    .width(dayWidth)
-                                    .height(2.dp)
-                                    .background(DangerRed)
-                            )
                         }
                     }
                 }
@@ -1932,11 +1983,6 @@ private fun CalendarEventChip(
     // True only while the finger is held down after the hold delay and the task is
     // armed for dragging. Resizable-only (selected) state must NOT stay highlighted.
     var isMoveArmed by remember(task.id) { mutableStateOf(false) }
-    val armedScale by animateFloatAsState(
-        targetValue = if (isMoveArmed) 1.06f else 1f,
-        animationSpec = tween(durationMillis = 120),
-        label = "moveArmedScale"
-    )
 
     val updatedOnTap by rememberUpdatedState(onTap)
     val updatedOnHold by rememberUpdatedState(onHold)
@@ -1948,10 +1994,12 @@ private fun CalendarEventChip(
     Box(
         modifier
             .size(widthDp, heightDp)
-            .graphicsLayer {
-                scaleX = armedScale
-                scaleY = armedScale
-            }
+            .then(
+                if (isMoveArmed) Modifier.graphicsLayer {
+                    scaleX = 1.06f
+                    scaleY = 1.06f
+                } else Modifier
+            )
             .onGloballyPositioned { chipCoords = it }
             .pointerInput(task.id) {
                 awaitEachGesture {
@@ -2048,79 +2096,64 @@ private fun CalendarEventChip(
             isHighlighted -> 0.24f
             else -> 0.15f
         }
+        val fillSolidColor = lerp(CardWhite, draggableTint, fillAlpha)
+        val borderColor = if (isHighlighted) draggableTint else draggableTint.copy(alpha = 0.4f)
+        val borderWidth = when {
+            isMoveArmed -> 2.2.dp
+            isHighlighted -> 1.8.dp
+            else -> 1.dp
+        }
+        val elev = when {
+            isBeingMoved -> 8.dp
+            isMoveArmed -> 6.dp
+            isHighlighted -> 4.dp
+            else -> 0.dp
+        }
 
-        Box(
+        Column(
             Modifier
                 .fillMaxSize()
-                .shadow(
-                    elevation = when {
-                        isBeingMoved -> 8.dp
-                        isMoveArmed -> 6.dp
-                        isHighlighted -> 4.dp
-                        else -> 0.dp
-                    },
-                    shape = RoundedCornerShape(6.dp)
-                )
-                .clip(RoundedCornerShape(6.dp))
-                .background(CardWhite)
-                .background(draggableTint.copy(alpha = fillAlpha))
-                .border(
-                    BorderStroke(
-                        width = when {
-                            isMoveArmed -> 2.2.dp
-                            isHighlighted -> 1.8.dp
-                            else -> 1.dp
-                        },
-                        color = if (isHighlighted) draggableTint else draggableTint.copy(alpha = 0.4f)
-                    ),
-                    RoundedCornerShape(6.dp)
-                )
+                .then(if (elev > 0.dp) Modifier.shadow(elev, Shape6) else Modifier)
+                .clip(Shape6)
+                .drawBehind {
+                    drawRect(fillSolidColor)
+                    drawRect(draggableTint, size = Size(3.dp.toPx(), size.height))
+                }
+                .border(BorderStroke(borderWidth, borderColor), Shape6)
+                .padding(start = 5.dp, top = 2.dp, end = 2.dp, bottom = 2.dp)
         ) {
-            Box(
-                Modifier
-                    .fillMaxHeight()
-                    .width(3.dp)
-                    .background(draggableTint)
-            )
-
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(start = 5.dp, top = 2.dp, end = 2.dp, bottom = 2.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = task.title,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary,
-                        maxLines = if (heightDp > 40.dp) 2 else 1,
-                        overflow = TextOverflow.Ellipsis,
-                        lineHeight = 11.5.sp,
-                        textDecoration = if (task.isCompleted) TextDecoration.LineThrough else null,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (task.repeat.isRepeating && !isContinuation) {
-                        Spacer(Modifier.width(2.dp))
-                        RepeatIcon(tint = draggableTint, modifier = Modifier.size(9.dp))
-                    }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = task.title,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = if (heightDp > 40.dp) 2 else 1,
+                    overflow = TextOverflow.Clip,
+                    lineHeight = 11.5.sp,
+                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else null,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (task.repeat.isRepeating && !isContinuation) {
+                    Spacer(Modifier.width(2.dp))
+                    RepeatIcon(tint = draggableTint, modifier = Modifier.size(9.dp))
                 }
-                if (heightDp > 28.dp && task.time != null) {
-                    val endTime = task.time.plusMinutes(task.durationMinutes.toLong())
-                    Text(
-                        text = when {
-                            isBeingMoved || isBeingResized ->
-                                "${task.time.format(FMT_TIME_SHORT)}–${endTime.format(FMT_TIME_SHORT)}"
-                            isContinuation -> "– ${endTime.format(FMT_TIME_AMPM)}"
-                            else -> task.time.format(FMT_TIME_AMPM)
-                        },
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = draggableTint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Clip
-                    )
-                }
+            }
+            if (heightDp > 28.dp && task.time != null) {
+                val endTime = task.time.plusMinutes(task.durationMinutes.toLong())
+                Text(
+                    text = when {
+                        isBeingMoved || isBeingResized ->
+                            "${task.time.format(FMT_TIME_SHORT)}–${endTime.format(FMT_TIME_SHORT)}"
+                        isContinuation -> "– ${endTime.format(FMT_TIME_AMPM)}"
+                        else -> task.time.format(FMT_TIME_AMPM)
+                    },
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = draggableTint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Clip
+                )
             }
         }
 
@@ -2472,25 +2505,27 @@ private fun DrawerTaskCard(
                         var lastWinPos = coords?.localToWindow(latestPos) ?: latestPos
                         updatedOnMoveStart(updatedTask, lastWinPos)
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
                                 change.consume()
-                                break
+                                val curCoords = cardCoords?.takeIf { it.isAttached }
+                                val curWin = curCoords?.localToWindow(change.position)
+                                    ?: (lastWinPos + change.positionChange())
+                                val delta = curWin - lastWinPos
+                                lastWinPos = curWin
+                                if (delta != Offset.Zero) {
+                                    updatedOnDragDelta(delta)
+                                }
                             }
-                            change.consume()
-                            val curCoords = cardCoords?.takeIf { it.isAttached }
-                            val curWin = curCoords?.localToWindow(change.position)
-                                ?: (lastWinPos + change.positionChange())
-                            val delta = curWin - lastWinPos
-                            lastWinPos = curWin
-                            if (delta != Offset.Zero) {
-                                updatedOnDragDelta(delta)
-                            }
+                        } finally {
+                            updatedOnDragEnd()
                         }
-
-                        updatedOnDragEnd()
                     }
                 }
             }

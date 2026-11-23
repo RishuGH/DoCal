@@ -42,8 +42,8 @@ private val LightColorScheme = lightColorScheme(
 
 @Composable
 fun DoCalTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    darkTheme: Boolean = false,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = when {

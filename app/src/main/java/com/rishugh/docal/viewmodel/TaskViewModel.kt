@@ -32,10 +32,8 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         if (application == null) {
             _tasks.value = repository.getTasks()
         } else {
-            viewModelScope.launch {
-                val loaded = withContext(Dispatchers.IO) {
-                    repository.getTasks()
-                }
+            viewModelScope.launch(Dispatchers.IO) {
+                val loaded = repository.getTasks()
                 _tasks.value = loaded
             }
         }
