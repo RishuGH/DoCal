@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.InstanceCreator
 import com.google.gson.JsonDeserializer
 import com.google.gson.JsonPrimitive
 import com.google.gson.JsonSerializer
 import com.google.gson.reflect.TypeToken
+import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +27,10 @@ class TaskRepository(context: Context? = null) {
 
     private val gson: Gson by lazy {
         GsonBuilder()
+            // Guarantees newly added fields (e.g. repeat rules) fall back to
+            // their Kotlin defaults when reading tasks saved by older versions.
+            .registerTypeAdapter(Task::class.java, InstanceCreator<Task> { Task(title = "") })
+            .registerTypeAdapter(RepeatRule::class.java, InstanceCreator<RepeatRule> { RepeatRule() })
             .registerTypeAdapter(LocalDate::class.java, JsonSerializer<LocalDate> { src, _, _ ->
                 JsonPrimitive(src.format(DateTimeFormatter.ISO_LOCAL_DATE))
             })

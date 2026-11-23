@@ -1,5 +1,6 @@
 package com.rishugh.docal.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
@@ -23,17 +24,21 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -53,10 +58,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rishugh.docal.model.RepeatFrequency
+import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
 import com.rishugh.docal.viewmodel.TaskViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,8 +75,12 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Constants, Cached Formatters & Palette (Zero Subcomposition Architecture)
@@ -78,6 +91,12 @@ private val TIME_COL_WIDTH     = 44.dp
 private val DAY_HEADER_HEIGHT  = 56.dp
 private val RESIZE_HANDLE_ZONE = 18.dp
 private const val HOLD_DURATION_MS = 300L
+
+// Free-flowing horizontal timeline: render a wide strip of days and translate it
+// continuously so the viewport can straddle two weeks (e.g. 5 days + 2 days).
+private const val RENDER_DAYS = 28
+private const val RENDER_EDGE_MARGIN_DAYS = 7
+private const val INITIAL_BACK_DAYS = 7L
 
 private val BgSurface     = Color(0xFFF8FAFC)
 private val CardWhite     = Color(0xFFFFFFFF)
@@ -133,6 +152,7 @@ private data class PositionedTask(
     val task: Task,
     val originalIndex: Int,
     val displayDate: LocalDate,
+    val occurrenceDate: LocalDate,
     val displayTime: LocalTime,
     val displayDur: Int,
     val dayOff: Int,
@@ -172,6 +192,14 @@ internal data class DragState(
     val isOverDrawer: Boolean = task.date == null
 )
 
+@Immutable
+private data class RepeatMoveRequest(
+    val taskId: String,
+    val occurrenceDate: LocalDate,
+    val newDate: LocalDate,
+    val newTime: LocalTime
+)
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Root Composable (Zero Subcomposition, Single ScrollState, Instant Startup)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -200,21 +228,104 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
         }
     }
 
-    // Single shared verticalScroll, horizontal zoom & pan, and smooth Animatable week slide offset
-    val vertScroll = rememberScrollState(initial = with(density) { (HOUR_HEIGHT * 8).roundToPx() })
-    val weekSlideOffsetPx = remember { Animatable(0f) }
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var horizPanPx by remember { mutableFloatStateOf(0f) }
+    // Free-flowing horizontal timeline (continuous pixel offset over a lazily rebased day strip)
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+    val baseDayWidth = remember(screenWidthDp) {
+        ((screenWidthDp - TIME_COL_WIDTH) / 7f).coerceAtLeast(36.dp)
+    }
+    val baseDayWidthPx = with(density) { baseDayWidth.toPx() }
+    val viewportGridWidthPx = baseDayWidthPx * 7f
 
-    fun animateToWeek(targetMonday: LocalDate, dir: Int) {
-        scope.launch {
-            val slideDist = with(density) { 180.dp.toPx() }
-            viewModel.setWeekStart(targetMonday)
-            weekSlideOffsetPx.snapTo(dir * slideDist)
-            weekSlideOffsetPx.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
-            )
+    val vertScroll = rememberScrollState(initial = with(density) { (HOUR_HEIGHT * 8).roundToPx() })
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var renderStart by remember { mutableStateOf(weekStart.minusDays(INITIAL_BACK_DAYS)) }
+    var gridOffsetPx by remember { mutableFloatStateOf(INITIAL_BACK_DAYS.toFloat() * baseDayWidthPx) }
+    var scrollStartFirstDate by remember { mutableStateOf<LocalDate?>(null) }
+    var animTargetFirstDate by remember { mutableStateOf<LocalDate?>(null) }
+    var scrollJob by remember { mutableStateOf<Job?>(null) }
+
+    fun dayWidthPxAt(scale: Float = zoomScale): Float = baseDayWidthPx * scale
+
+    fun firstVisibleDateFor(offsetPx: Float): LocalDate {
+        val dayW = dayWidthPxAt().coerceAtLeast(1f)
+        return renderStart.plusDays(floor(offsetPx / dayW + 0.001f).toLong())
+    }
+
+    fun applyGridOffset(newOffset: Float, scale: Float = zoomScale) {
+        val dayW = dayWidthPxAt(scale)
+        if (dayW <= 0f) return
+        val firstVisible = floor(newOffset / dayW).toInt()
+        val visibleDays = ceil(viewportGridWidthPx / dayW).toInt().coerceAtLeast(1)
+        val minFirst = RENDER_EDGE_MARGIN_DAYS
+        val maxFirst = (RENDER_DAYS - RENDER_EDGE_MARGIN_DAYS - visibleDays).coerceAtLeast(minFirst)
+        val shift = when {
+            firstVisible < minFirst -> firstVisible - minFirst
+            firstVisible > maxFirst -> firstVisible - maxFirst
+            else -> 0
+        }
+        if (shift != 0) {
+            renderStart = renderStart.plusDays(shift.toLong())
+            gridOffsetPx = newOffset - shift * dayW
+        } else {
+            gridOffsetPx = newOffset
+        }
+    }
+
+    fun animateGridOffsetTo(target: Float, durationMs: Int = 300) {
+        animTargetFirstDate = firstVisibleDateFor(target)
+        scrollJob?.cancel()
+        scrollJob = scope.launch {
+            animate(
+                initialValue = gridOffsetPx,
+                targetValue = target,
+                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+            ) { value, _ ->
+                gridOffsetPx = value
+            }
+            applyGridOffset(gridOffsetPx)
+        }
+    }
+
+    fun animateScrollByDays(deltaDays: Float) {
+        animateGridOffsetTo(gridOffsetPx + deltaDays * dayWidthPxAt())
+    }
+
+    // Fast flick: animate a full week in the swipe direction, aligned to Monday.
+    // Consecutive flicks chain from the in-flight animation target so each flick
+    // adds another full week even when triggered mid-animation.
+    fun animateWeekJump(dir: Int) {
+        val dayW = dayWidthPxAt().coerceAtLeast(1f)
+        val baseDate = scrollStartFirstDate ?: firstVisibleDateFor(gridOffsetPx)
+        val targetDate = baseDate.with(DayOfWeek.MONDAY).plusWeeks(dir.toLong())
+        val targetOffset = ChronoUnit.DAYS.between(renderStart, targetDate).toFloat() * dayW
+        animateGridOffsetTo(targetOffset, durationMs = 260)
+    }
+
+    // Free scrolling is allowed mid-gesture, but on release the timeline snaps to
+    // the nearest whole day so the day columns stay aligned to the grid.
+    fun snapGridOffsetToNearestDay() {
+        val dayW = dayWidthPxAt()
+        if (dayW <= 0f) return
+        val snapped = (gridOffsetPx / dayW).roundToInt() * dayW
+        if (abs(snapped - gridOffsetPx) < 0.5f) return
+        animateGridOffsetTo(snapped, durationMs = 180)
+    }
+
+    fun jumpToDate(date: LocalDate) {
+        scrollJob?.cancel()
+        renderStart = date.minusDays(INITIAL_BACK_DAYS)
+        gridOffsetPx = INITIAL_BACK_DAYS.toFloat() * dayWidthPxAt()
+    }
+
+    // Keep the top bar's month/week label in sync with the leftmost visible day.
+    // Derived state ensures scrolling only invalidates this tiny value instead of
+    // recomposing the entire calendar on every pixel of movement.
+    val visibleMonday by remember(baseDayWidthPx) {
+        derivedStateOf { firstVisibleDateFor(gridOffsetPx).with(DayOfWeek.MONDAY) }
+    }
+    LaunchedEffect(visibleMonday) {
+        if (viewModel.currentWeekStart.value != visibleMonday) {
+            viewModel.setWeekStart(visibleMonday)
         }
     }
 
@@ -224,9 +335,14 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
     val itemBoundsMap  = remember { mutableStateMapOf<String, Rect>() }
 
     var activeSheetTask by remember { mutableStateOf<Task?>(null) }
+    var activeSheetOccurrenceDate by remember { mutableStateOf<LocalDate?>(null) }
+    var selectedOccurrenceDate by remember { mutableStateOf<LocalDate?>(null) }
+    var deleteDialogTask by remember { mutableStateOf<Task?>(null) }
+    var deleteDialogDate by remember { mutableStateOf<LocalDate?>(null) }
+    var repeatMoveRequest by remember { mutableStateOf<RepeatMoveRequest?>(null) }
 
-    // ── Stable, Direct Snap Helper (Zoom & Pan Aware!) ──────────────────────
-    fun snapToGrid(windowPos: Offset, grabOffsetY: Float, currentMonday: LocalDate = weekStart): Pair<LocalDate?, LocalTime?> {
+    // ── Stable, Direct Snap Helper (Zoom & Free-Scroll Aware!) ─────────────
+    fun snapToGrid(windowPos: Offset, grabOffsetY: Float): Pair<LocalDate?, LocalTime?> {
         val vp = viewportBounds ?: return null to null
         val gutterPx  = with(density) { TIME_COL_WIDTH.toPx() }
         val headerPx  = with(density) { DAY_HEADER_HEIGHT.toPx() }
@@ -243,41 +359,38 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
             return null to null
         }
 
-        val viewportW = (gridRight - gridLeft).coerceAtLeast(1f)
-        val totalGridW = viewportW * zoomScale
-        val dayPx = totalGridW / 7f
+        val dayW = dayWidthPxAt().coerceAtLeast(1f)
+        val relXInContent = (windowPos.x - gridLeft) + gridOffsetPx
+        val dayIdx = floor(relXInContent / dayW).toInt().coerceIn(0, RENDER_DAYS - 1)
 
-        val relXInViewport = (windowPos.x - gridLeft).coerceIn(0f, viewportW - 1f)
-        val relXInContent = (relXInViewport + horizPanPx).coerceIn(0f, totalGridW - 1f)
         val relYInScroll = (windowPos.y - gridTop) + vertScroll.value - grabOffsetY
         val maxScrollY = hourPx * 24f - 1f
         val clampedY = relYInScroll.coerceIn(0f, maxScrollY)
 
-        val dayIdx = (relXInContent / dayPx).toInt().coerceIn(0, 6)
         val rawMinutes = (clampedY / hourPx * 60f).roundToInt()
         val snappedTotalMin = ((rawMinutes / 15f).roundToInt() * 15).coerceIn(0, 23 * 60 + 45)
         val h = snappedTotalMin / 60
         val m = snappedTotalMin % 60
 
-        return currentMonday.plusDays(dayIdx.toLong()) to LocalTime.of(h, m)
+        return renderStart.plusDays(dayIdx.toLong()) to LocalTime.of(h, m)
     }
 
     // Converts the snapped chip-top position back into the task's real start,
     // accounting for how far into a multi-day task the grabbed segment begins.
     fun resolveMoveStart(gridDate: LocalDate, gridTime: LocalTime, shiftMinutes: Int): Pair<LocalDate, LocalTime> {
-        val dayOff = ChronoUnit.DAYS.between(weekStart, gridDate).toInt()
+        val dayOff = ChronoUnit.DAYS.between(renderStart, gridDate).toInt()
         val totalMin = dayOff * 24 * 60 + gridTime.hour * 60 + gridTime.minute - shiftMinutes
         val newDayOff = Math.floorDiv(totalMin, 24 * 60)
         val newMin = Math.floorMod(totalMin, 24 * 60)
-        return weekStart.plusDays(newDayOff.toLong()) to LocalTime.of(newMin / 60, newMin % 60)
+        return renderStart.plusDays(newDayOff.toLong()) to LocalTime.of(newMin / 60, newMin % 60)
     }
 
-    // ── Smooth Google Calendar-Style Edge Week Switching & Vertical/Horizontal Auto-Scroll ──
+    // ── Edge Auto-Scroll (vertical smooth, horizontal smooth day steps while dragging) ──
     val isDraggingMove = drag?.mode == DragMode.MOVE && drag?.isOverDrawer == false
     LaunchedEffect(isDraggingMove) {
         if (isDraggingMove) {
-            var edgeHoldMs = 0L
-            var lastEdgeDir = 0
+            var lastStepDir = 0
+            var dayStepAccumMs = 0L
 
             while (true) {
                 delay(24)
@@ -291,27 +404,24 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                 val gridRight = vp.right
                 val gridTop = vp.top + headerPx
                 val gridBottom = vp.bottom
-                val viewportW = (gridRight - gridLeft).coerceAtLeast(1f)
-                val maxPanPx = (viewportW * (zoomScale - 1f)).coerceAtLeast(0f)
 
                 // 1. Vertical auto-scroll near top or bottom
                 val vZonePx = with(density) { 54.dp.toPx() }
                 val maxVSpeed = with(density) { 11.dp.toPx() }
                 val wy = current.windowPos.y
-                var didScrollOrPan = false
                 if (wy in gridTop..(gridTop + vZonePx) && vertScroll.value > 0) {
                     val ratio = 1f - ((wy - gridTop) / vZonePx).coerceIn(0f, 1f)
                     vertScroll.scrollBy(-maxVSpeed * ratio)
-                    didScrollOrPan = true
                 } else if (wy in (gridBottom - vZonePx)..gridBottom && vertScroll.value < vertScroll.maxValue) {
                     val ratio = 1f - ((gridBottom - wy) / vZonePx).coerceIn(0f, 1f)
                     vertScroll.scrollBy(maxVSpeed * ratio)
-                    didScrollOrPan = true
                 }
 
-                // 2. Smooth horizontal pan (when zoomed in) & week switching near left or right edge
-                val hZonePx = with(density) { 36.dp.toPx() }
-                val maxHSpeed = with(density) { 10.dp.toPx() }
+                // 2. Smooth, day-by-day horizontal stepping while a task is held.
+                //    Each step is a short eased animation to the next whole day; the
+                //    cadence slows down near the shallow edge and speeds up as the
+                //    finger is pushed deeper.
+                val hZonePx = with(density) { 44.dp.toPx() }
                 val wx = current.windowPos.x
                 val dir = when {
                     wx <= gridLeft + hZonePx -> -1
@@ -319,48 +429,41 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                     else -> 0
                 }
 
-                if (dir == -1 && horizPanPx > 0.5f) {
-                    val ratio = 1f - ((wx - gridLeft) / hZonePx).coerceIn(0f, 1f)
-                    horizPanPx = (horizPanPx - maxHSpeed * ratio).coerceIn(0f, maxPanPx)
-                    didScrollOrPan = true
-                    edgeHoldMs = 0L
-                } else if (dir == 1 && horizPanPx < maxPanPx - 0.5f) {
-                    val ratio = 1f - ((gridRight - wx) / hZonePx).coerceIn(0f, 1f)
-                    horizPanPx = (horizPanPx + maxHSpeed * ratio).coerceIn(0f, maxPanPx)
-                    didScrollOrPan = true
-                    edgeHoldMs = 0L
-                } else if (dir != 0 && !weekSlideOffsetPx.isRunning) {
-                    if (dir == lastEdgeDir) {
-                        edgeHoldMs += 24L
+                if (dir != 0) {
+                    val penetration = if (dir == -1) {
+                        gridLeft + hZonePx - wx
                     } else {
-                        lastEdgeDir = dir
-                        edgeHoldMs = 0L
+                        wx - (gridRight - hZonePx)
                     }
+                    val ratio = (penetration / hZonePx).coerceIn(0f, 1f)
+                    val intervalMs = (380f - 220f * ratio).toLong().coerceIn(160L, 380L)
 
-                    if (edgeHoldMs >= 360L) {
-                        edgeHoldMs = -240L
-                        val targetMonday = weekStart.plusWeeks(dir.toLong())
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (dir == 1) horizPanPx = 0f else horizPanPx = maxPanPx
-                        animateToWeek(targetMonday, dir)
+                    if (lastStepDir != dir) {
+                        lastStepDir = dir
+                        dayStepAccumMs = intervalMs // force an immediate first step
+                    }
+                    dayStepAccumMs += 24L
 
-                        val latest = drag ?: break
-                        val (newDate, newTime) = snapToGrid(latest.windowPos, latest.grabOffsetY, targetMonday)
-                        if (newDate != null && newTime != null) {
-                            val (sd, st) = resolveMoveStart(newDate, newTime, latest.moveShiftMinutes)
-                            drag = latest.copy(snappedDate = sd, snappedTime = st)
-                        }
+                    if (dayStepAccumMs >= intervalMs && scrollJob?.isActive != true) {
+                        dayStepAccumMs = 0L
+                        val dayW = dayWidthPxAt().coerceAtLeast(1f)
+                        val currentDay = (gridOffsetPx / dayW).roundToInt()
+                        val stepDurationMs = (intervalMs * 3 / 4).toInt().coerceIn(110, 190)
+                        animateGridOffsetTo((currentDay + dir) * dayW, stepDurationMs)
                     }
                 } else {
-                    lastEdgeDir = 0
-                    edgeHoldMs = 0L
+                    lastStepDir = 0
+                    dayStepAccumMs = 0L
                 }
 
-                if (didScrollOrPan) {
-                    val (nd, nt) = snapToGrid(current.windowPos, current.grabOffsetY)
-                    if (nd != null && nt != null) {
-                        val (sd, st) = resolveMoveStart(nd, nt, current.moveShiftMinutes)
-                        drag = current.copy(snappedDate = sd, snappedTime = st)
+                // Keep the dragged preview glued to the day under the finger while
+                // the timeline is animating underneath it.
+                val latest = drag ?: break
+                val (nd, nt) = snapToGrid(latest.windowPos, latest.grabOffsetY)
+                if (nd != null && nt != null) {
+                    val (sd, st) = resolveMoveStart(nd, nt, latest.moveShiftMinutes)
+                    if (sd != latest.snappedDate || st != latest.snappedTime) {
+                        drag = latest.copy(snappedDate = sd, snappedTime = st)
                     }
                 }
             }
@@ -370,8 +473,10 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
     // ── Drag Callbacks ──────────────────────────────────────────────────────
     val onMoveStart: (Task, Offset, Float, Boolean, Int) -> Unit = { task, windowPos, grabOffsetY, fromDrawer, moveShiftMinutes ->
         dismissKeyboard()
+        scrollJob?.cancel()
         if (!fromDrawer) {
             viewModel.selectTask(task.id)
+            selectedOccurrenceDate = task.date
         }
         val (initDate, initTime) = if (!fromDrawer) {
             task.date to task.time
@@ -400,6 +505,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
         dismissKeyboard()
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         viewModel.selectTask(task.id)
+        selectedOccurrenceDate = task.date
         drag = DragState(
             task = task,
             mode = mode,
@@ -524,7 +630,22 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
         drag?.let { d ->
             when (d.mode) {
                 DragMode.MOVE -> {
-                    if (d.isOverDrawer) {
+                    val movedToNewSlot = !d.isOverDrawer &&
+                        d.snappedDate != null && d.snappedTime != null &&
+                        (d.snappedDate != d.originDate || d.snappedTime != d.originTime)
+                    val baseTask = tasks.find { it.id == d.task.id }
+                    val occurrenceDate = d.task.date
+
+                    if (!d.fromDrawer && movedToNewSlot && baseTask != null &&
+                        baseTask.repeat.isRepeating && baseTask.date != null && occurrenceDate != null
+                    ) {
+                        repeatMoveRequest = RepeatMoveRequest(
+                            taskId = baseTask.id,
+                            occurrenceDate = occurrenceDate,
+                            newDate = d.snappedDate!!,
+                            newTime = d.snappedTime!!
+                        )
+                    } else if (d.isOverDrawer) {
                         if (!d.fromDrawer) {
                             viewModel.updateTaskTime(d.task.id, null, null)
                         }
@@ -548,6 +669,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
             }
         }
         drag = null
+        snapGridOffsetToNearestDay()
     }
 
     // ── Drawer animation (GPU-accelerated via graphicsLayer) ────────────────
@@ -579,18 +701,16 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                         isDrawerOpen     = isDrawerOpen,
                         zoomScale        = zoomScale,
                         onResetZoom      = {
+                            val centerDate = renderStart.plusDays(
+                                floor((gridOffsetPx + viewportGridWidthPx / 2f) / dayWidthPxAt()).toLong()
+                            )
                             zoomScale = 1f
-                            horizPanPx = 0f
+                            renderStart = centerDate.minusDays(INITIAL_BACK_DAYS + 3)
+                            gridOffsetPx = (INITIAL_BACK_DAYS + 3) * baseDayWidthPx
                         },
-                        onPrev           = { animateToWeek(weekStart.minusWeeks(1), -1) },
-                        onNext           = { animateToWeek(weekStart.plusWeeks(1), 1) },
-                        onToday          = {
-                            val todayMonday = LocalDate.now().with(DayOfWeek.MONDAY)
-                            if (todayMonday != weekStart) {
-                                val dir = if (todayMonday.isAfter(weekStart)) 1 else -1
-                                animateToWeek(todayMonday, dir)
-                            }
-                        },
+                        onPrev           = { animateScrollByDays(-7f) },
+                        onNext           = { animateScrollByDays(7f) },
+                        onToday          = { jumpToDate(LocalDate.now().with(DayOfWeek.MONDAY)) },
                         onDrawer         = viewModel::toggleDrawer
                     )
                 },
@@ -603,29 +723,67 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                 ) {
                     CalendarWeeklyView(
                         tasks             = tasks,
-                        weekStart         = weekStart,
-                        weekSlideOffsetPx = weekSlideOffsetPx.value,
+                        renderStart       = renderStart,
+                        renderDays        = RENDER_DAYS,
+                        baseDayWidth      = baseDayWidth,
+                        gridOffsetPx      = { gridOffsetPx },
                         zoomScale         = zoomScale,
-                        horizPanPx        = horizPanPx,
-                        onZoomPanChange   = { newScale, newPan ->
+                        onZoomPanChange   = { newScale, newOffset ->
+                            scrollJob?.cancel()
                             zoomScale = newScale
-                            horizPanPx = newPan
+                            applyGridOffset(newOffset, newScale)
+                        },
+                        onPanBy           = { deltaPx ->
+                            scrollJob?.cancel()
+                            applyGridOffset(gridOffsetPx - deltaPx)
+                        },
+                        onScrollStart     = {
+                            scrollStartFirstDate = if (scrollJob?.isActive == true) {
+                                animTargetFirstDate ?: firstVisibleDateFor(gridOffsetPx)
+                            } else {
+                                firstVisibleDateFor(gridOffsetPx)
+                            }
+                            animTargetFirstDate = null
+                        },
+                        onScrollEnd       = { velocity ->
+                            val flingThreshold = with(density) { 350.dp.toPx() }
+                            if (abs(velocity) >= flingThreshold) {
+                                animateWeekJump(if (velocity > 0f) -1 else 1)
+                            } else {
+                                snapGridOffsetToNearestDay()
+                            }
                         },
                         vertScroll        = vertScroll,
                         selectedTaskId    = selectedTaskId,
+                        selectedOccurrenceDate = selectedOccurrenceDate,
                         dragState         = drag,
                         onViewportBounds  = { viewportBounds = it },
-                        onEmptyTap        = { viewModel.selectTask(null) },
-                        onTaskTap         = { task ->
+                        onEmptyTap        = {
                             viewModel.selectTask(null)
-                            activeSheetTask = task
+                            selectedOccurrenceDate = null
                         },
-                        onTaskHold        = { task ->
+                        onTaskTap         = { task, occurrenceDate ->
+                            viewModel.selectTask(null)
+                            selectedOccurrenceDate = null
+                            activeSheetTask = task
+                            activeSheetOccurrenceDate = occurrenceDate
+                        },
+                        onTaskHold        = { task, occurrenceDate ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.selectTask(task.id)
+                            selectedOccurrenceDate = occurrenceDate
                         },
-                        onSwipeWeek       = { dir ->
-                            animateToWeek(weekStart.plusWeeks(dir.toLong()), dir)
+                        onDuplicateTask   = { task, occurrenceDate ->
+                            viewModel.duplicateTask(task.id, occurrenceDate)
+                        },
+                        onDeleteTask      = { task, occurrenceDate ->
+                            val base = tasks.find { it.id == task.id } ?: task
+                            if (base.repeat.isRepeating) {
+                                deleteDialogTask = base
+                                deleteDialogDate = occurrenceDate
+                            } else {
+                                viewModel.deleteTask(base.id)
+                            }
                         },
                         onMoveStart       = { task, pos, grabY, shift -> onMoveStart(task, pos, grabY, false, shift) },
                         onResizeStart     = onResizeStart,
@@ -660,6 +818,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                         onAddTaskModal = {
                             dismissKeyboard()
                             activeSheetTask = Task(title = "", color = PALETTE.first())
+                            activeSheetOccurrenceDate = null
                         },
                         onQuickAddTask = { title ->
                             viewModel.addTask(title = title, color = PALETTE.random())
@@ -668,6 +827,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                         onTaskTap      = {
                             dismissKeyboard()
                             activeSheetTask = it
+                            activeSheetOccurrenceDate = it.date
                         },
                         onToggle       = viewModel::toggleTaskComplete,
                         onItemBounds   = { id, rect -> itemBoundsMap[id] = rect },
@@ -733,30 +893,95 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                 val existing = tasks.find { it.id == sheetTask.id }
                 val isNew = existing == null
                 val currentTask = existing ?: sheetTask
+                val occurrenceDate = activeSheetOccurrenceDate
+                val initialCompleted = if (occurrenceDate != null) {
+                    currentTask.isCompletedOn(occurrenceDate)
+                } else {
+                    currentTask.isCompleted
+                }
 
                 MinimalTaskSheet(
-                    task       = currentTask,
-                    isNew      = isNew,
-                    onDismiss  = { activeSheetTask = null },
-                    onSave     = { title, desc, color, dur, completed ->
+                    task             = currentTask,
+                    occurrenceDate   = occurrenceDate,
+                    initialCompleted = initialCompleted,
+                    isNew            = isNew,
+                    onDismiss        = {
+                        activeSheetTask = null
+                        activeSheetOccurrenceDate = null
+                    },
+                    onSave           = { title, desc, color, dur, completed, repeat ->
                         if (isNew) {
-                            viewModel.addTask(title, desc, color, dur)
+                            viewModel.addTask(title, desc, color, dur, repeat)
                         } else {
-                            viewModel.updateTask(currentTask.id, title, desc, color, dur)
-                            if (completed != currentTask.isCompleted) {
-                                viewModel.toggleTaskComplete(currentTask.id)
+                            viewModel.updateTask(currentTask.id, title, desc, color, dur, repeat)
+                            if (completed != initialCompleted) {
+                                if (repeat.isRepeating && occurrenceDate != null) {
+                                    viewModel.toggleOccurrenceComplete(currentTask.id, occurrenceDate)
+                                } else {
+                                    viewModel.toggleTaskComplete(currentTask.id)
+                                }
                             }
                         }
                         activeSheetTask = null
+                        activeSheetOccurrenceDate = null
                     },
-                    onUnschedule = {
+                    onUnschedule     = {
                         viewModel.updateTaskTime(currentTask.id, null, null)
                         activeSheetTask = null
+                        activeSheetOccurrenceDate = null
                     },
-                    onDelete   = {
-                        viewModel.deleteTask(currentTask.id)
+                    onDelete         = {
+                        if (currentTask.repeat.isRepeating && occurrenceDate != null) {
+                            deleteDialogTask = currentTask
+                            deleteDialogDate = occurrenceDate
+                        } else {
+                            viewModel.deleteTask(currentTask.id)
+                        }
                         activeSheetTask = null
+                        activeSheetOccurrenceDate = null
                     }
+                )
+            }
+
+            // ── Delete repeating task confirmation ─────────────────────
+            deleteDialogTask?.let { task ->
+                val date = deleteDialogDate
+                if (date != null) {
+                    DeleteRepeatDialog(
+                        onDeleteThis      = {
+                            viewModel.deleteOccurrence(task.id, date)
+                            deleteDialogTask = null
+                            deleteDialogDate = null
+                        },
+                        onDeleteFollowing = {
+                            viewModel.deleteOccurrenceAndFollowing(task.id, date)
+                            deleteDialogTask = null
+                            deleteDialogDate = null
+                        },
+                        onDismiss         = {
+                            deleteDialogTask = null
+                            deleteDialogDate = null
+                        }
+                    )
+                }
+            }
+
+            // ── Move repeating occurrence confirmation ─────────────────
+            repeatMoveRequest?.let { request ->
+                RepeatMoveDialog(
+                    onOnlyThis        = {
+                        viewModel.moveOccurrenceOnly(
+                            request.taskId, request.occurrenceDate, request.newDate, request.newTime
+                        )
+                        repeatMoveRequest = null
+                    },
+                    onThisAndFollowing = {
+                        viewModel.moveOccurrenceAndFollowing(
+                            request.taskId, request.occurrenceDate, request.newDate, request.newTime
+                        )
+                        repeatMoveRequest = null
+                    },
+                    onCancel          = { repeatMoveRequest = null }
                 )
             }
         }
@@ -896,19 +1121,25 @@ private fun CalendarTopBar(
 @Composable
 internal fun CalendarWeeklyView(
     tasks: List<Task>,
-    weekStart: LocalDate,
-    weekSlideOffsetPx: Float,
+    renderStart: LocalDate,
+    renderDays: Int,
+    baseDayWidth: Dp,
+    gridOffsetPx: () -> Float,
     zoomScale: Float,
-    horizPanPx: Float,
     onZoomPanChange: (Float, Float) -> Unit,
+    onPanBy: (Float) -> Unit,
+    onScrollStart: () -> Unit,
+    onScrollEnd: (Float) -> Unit,
     vertScroll: ScrollState,
     selectedTaskId: String?,
+    selectedOccurrenceDate: LocalDate?,
     dragState: DragState?,
     onViewportBounds: (Rect) -> Unit,
     onEmptyTap: () -> Unit,
-    onTaskTap: (Task) -> Unit,
-    onTaskHold: (Task) -> Unit,
-    onSwipeWeek: (Int) -> Unit,
+    onTaskTap: (Task, LocalDate) -> Unit,
+    onTaskHold: (Task, LocalDate) -> Unit,
+    onDuplicateTask: (Task, LocalDate) -> Unit,
+    onDeleteTask: (Task, LocalDate) -> Unit,
     onMoveStart: (Task, Offset, Float, Int) -> Unit,
     onResizeStart: (Task, Offset, DragMode) -> Unit,
     onDragDelta: (Offset) -> Unit,
@@ -916,21 +1147,33 @@ internal fun CalendarWeeklyView(
 ) {
     val today = remember { LocalDate.now() }
     val density = LocalDensity.current
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
-    val baseDayWidth = remember(screenWidthDp) {
-        ((screenWidthDp - TIME_COL_WIDTH) / 7f).coerceAtLeast(36.dp)
-    }
     val dayWidth = baseDayWidth * zoomScale
     val viewportGridWidthPx = with(density) { (baseDayWidth * 7f).toPx() }
     val gutterWidthPx = with(density) { TIME_COL_WIDTH.toPx() }
 
     val updatedZoomScale by rememberUpdatedState(zoomScale)
-    val updatedHorizPanPx by rememberUpdatedState(horizPanPx)
     val updatedOnZoomPanChange by rememberUpdatedState(onZoomPanChange)
-    val updatedOnSwipeWeek by rememberUpdatedState(onSwipeWeek)
+    val updatedOnPanBy by rememberUpdatedState(onPanBy)
+    val updatedOnScrollStart by rememberUpdatedState(onScrollStart)
+    val updatedOnScrollEnd by rememberUpdatedState(onScrollEnd)
 
     var lastViewportRect by remember { mutableStateOf<Rect?>(null) }
-    val weekEnd = remember(weekStart) { weekStart.plusDays(6) }
+    val renderEnd = remember(renderStart, renderDays) {
+        renderStart.plusDays((renderDays - 1).toLong())
+    }
+
+    // Only the days near the viewport are composed. This keeps the first frame and
+    // every day-crossing recomposition cheap even though the timeline strip is wide.
+    val dayWidthPx = with(density) { dayWidth.toPx() }.coerceAtLeast(1f)
+    val visibleDayWindow by remember(dayWidthPx, viewportGridWidthPx) {
+        derivedStateOf {
+            val first = floor(gridOffsetPx() / dayWidthPx).toInt()
+            val span = ceil(viewportGridWidthPx / dayWidthPx).toInt().coerceAtLeast(1)
+            first to span
+        }
+    }
+    val windowStart = (visibleDayWindow.first - 1).coerceIn(0, renderDays)
+    val windowEnd = (visibleDayWindow.first + visibleDayWindow.second + 1).coerceIn(0, renderDays)
 
     // Pre-measure the 23 hour labels ONCE so the grid has ZERO Text composables!
     val textMeasurer = rememberTextMeasurer()
@@ -947,22 +1190,61 @@ internal fun CalendarWeeklyView(
         }
     }
 
-    // Keep the currently dragged task in weekTasks even when weekStart changes to next/prev week
+    // Keep the currently dragged task in rangeTasks even when the render window shifts
     // so its CalendarEventChip (and its active pointerInput gesture!) never unmounts mid-drag!
-    val weekTasks = remember(tasks, weekStart, dragState?.task?.id) {
-        tasks.filter { task ->
-            val d = task.date
-            val isBeingDraggedFromCalendar = dragState?.task?.id == task.id && d != null
-            if (d == null) return@filter isBeingDraggedFromCalendar
-            val start = d.atTime(task.time ?: LocalTime.MIDNIGHT)
-            val end = start.plusMinutes(task.durationMinutes.coerceAtLeast(15).toLong())
-            val overlapsWeek = end.isAfter(weekStart.atStartOfDay()) &&
-                start.isBefore(weekEnd.plusDays(1).atStartOfDay())
-            overlapsWeek || isBeingDraggedFromCalendar
+    // Repeating tasks are expanded into virtual occurrences for every date in the rendered strip.
+    val weekTasks = remember(tasks, renderStart, renderDays, dragState?.task?.id, dragState?.task?.date) {
+        val dragged = dragState?.task
+        val expandFrom = renderStart.minusDays(1)
+        buildList {
+            tasks.forEach { task ->
+                val anchor = task.date
+                val isBeingDraggedFromCalendar = dragged?.id == task.id && dragged.date == anchor && anchor != null
+                if (anchor == null) {
+                    if (isBeingDraggedFromCalendar) add(task)
+                    return@forEach
+                }
+
+                val dates = if (task.repeat.isRepeating) {
+                    val inRange = task.repeat.occurrenceDates(
+                        anchor = anchor,
+                        rangeStart = expandFrom,
+                        rangeEnd = renderEnd,
+                        excluded = task.excludedDates.toSet(),
+                        until = task.repeatUntil
+                    )
+                    // Keep the occurrence being dragged composed even if the strip scrolls past it.
+                    val draggedDate = dragged?.date
+                    if (dragged?.id == task.id && draggedDate != null && draggedDate !in inRange) {
+                        inRange + draggedDate
+                    } else {
+                        inRange
+                    }
+                } else {
+                    listOf(anchor)
+                }
+
+                var addedAny = false
+                dates.forEach { date ->
+                    val occurrence = if (task.repeat.isRepeating) {
+                        task.copy(date = date, isCompleted = task.isCompletedOn(date))
+                    } else {
+                        task
+                    }
+                    val start = date.atTime(task.time ?: LocalTime.MIDNIGHT)
+                    val end = start.plusMinutes(task.durationMinutes.coerceAtLeast(15).toLong())
+                    val overlapsRange = end.isAfter(renderStart.atStartOfDay()) &&
+                        start.isBefore(renderEnd.plusDays(1).atStartOfDay())
+                    val isDraggedOccurrence = dragged?.id == task.id && dragged.date == date
+                    if (overlapsRange || isDraggedOccurrence) {
+                        add(occurrence)
+                        addedAny = true
+                    }
+                }
+                if (isBeingDraggedFromCalendar && !addedAny) add(task)
+            }
         }
     }
-
-    var horizSwipeAccum by remember { mutableFloatStateOf(0f) }
 
     Column(
         Modifier
@@ -1008,12 +1290,11 @@ internal fun CalendarWeeklyView(
                                 val actualRatio = newScale / oldScale
                                 val centroidDeltaX = centroidX - prevCentroidX
 
-                                val maxPan = (viewportGridWidthPx * (newScale - 1f)).coerceAtLeast(0f)
-                                val contentX = updatedHorizPanPx + prevCentroidX
-                                val newPan = (contentX * actualRatio - centroidX).coerceIn(0f, maxPan)
+                                val contentX = gridOffsetPx() + prevCentroidX
+                                val newOffset = contentX * actualRatio - centroidX
 
                                 if (abs(newScale - oldScale) > 0.002f || abs(centroidDeltaX) > 0.5f) {
-                                    updatedOnZoomPanChange(newScale, newPan)
+                                    updatedOnZoomPanChange(newScale, newOffset)
                                 }
                                 prevPinchDist = dist
                                 prevCentroidX = centroidX
@@ -1026,48 +1307,46 @@ internal fun CalendarWeeklyView(
                     }
                 }
             }
-            // 1-Finger Horizontal Pan (when zoomed in) or Week Swipe (at 1x or past edges)
-            .pointerInput(weekStart, dragState == null, viewportGridWidthPx) {
+            // 1-Finger free horizontal scrolling of the timeline.
+            // Slow drags scroll smoothly and snap to the nearest day; fast flicks
+            // jump a whole week with a quick snapped animation.
+            .pointerInput(dragState == null, viewportGridWidthPx) {
                 if (dragState != null) return@pointerInput
+                val velocityTracker = VelocityTracker()
+                var dragStartMs = 0L
+                var totalDragPx = 0f
                 detectHorizontalDragGestures(
-                    onDragStart = { horizSwipeAccum = 0f },
+                    onDragStart = { startPosition ->
+                        dragStartMs = SystemClock.uptimeMillis()
+                        totalDragPx = 0f
+                        velocityTracker.resetTracking()
+                        velocityTracker.addPosition(dragStartMs, startPosition)
+                        updatedOnScrollStart()
+                    },
                     onHorizontalDrag = { change, dragAmount ->
-                        val scale = updatedZoomScale
-                        if (scale > 1.01f) {
-                            val maxPan = (viewportGridWidthPx * (scale - 1f)).coerceAtLeast(0f)
-                            val curPan = updatedHorizPanPx
-                            val proposedPan = curPan - dragAmount
-                            if (proposedPan in 0f..maxPan) {
-                                change.consume()
-                                updatedOnZoomPanChange(scale, proposedPan)
-                                horizSwipeAccum = 0f
-                            } else {
-                                val clampedPan = proposedPan.coerceIn(0f, maxPan)
-                                if (clampedPan != curPan) {
-                                    updatedOnZoomPanChange(scale, clampedPan)
-                                }
-                                horizSwipeAccum += dragAmount
-                            }
-                        } else {
-                            horizSwipeAccum += dragAmount
-                        }
+                        totalDragPx += dragAmount
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        change.consume()
+                        updatedOnPanBy(dragAmount)
                     },
                     onDragEnd = {
-                        val scale = updatedZoomScale
-                        val maxPan = (viewportGridWidthPx * (scale - 1f)).coerceAtLeast(0f)
-                        if (horizSwipeAccum > 95f) {
-                            updatedOnZoomPanChange(scale, maxPan)
-                            updatedOnSwipeWeek(-1)
-                        } else if (horizSwipeAccum < -95f) {
-                            updatedOnZoomPanChange(scale, 0f)
-                            updatedOnSwipeWeek(1)
+                        val elapsedMs = (SystemClock.uptimeMillis() - dragStartMs).coerceAtLeast(1L)
+                        val averageVelocity = totalDragPx / (elapsedMs / 1000f)
+                        val trackedVelocity = velocityTracker.calculateVelocity().x
+                        // Use whichever is stronger: a quick flick with very few
+                        // samples can otherwise be misread as a slow swipe.
+                        val velocity = if (abs(trackedVelocity) >= abs(averageVelocity)) {
+                            trackedVelocity
+                        } else {
+                            averageVelocity
                         }
-                        horizSwipeAccum = 0f
-                    }
+                        updatedOnScrollEnd(velocity)
+                    },
+                    onDragCancel = { updatedOnScrollEnd(0f) }
                 )
             }
     ) {
-        // ── 7-Day Header Row ────────────────────────────────────────────────
+        // ── Day Header Row ──────────────────────────────────────────────────
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1100,12 +1379,13 @@ internal fun CalendarWeeklyView(
                 Row(
                     Modifier
                         .wrapContentWidth(Alignment.Start, unbounded = true)
-                        .width(dayWidth * 7)
+                        .width(dayWidth * renderDays)
                         .fillMaxHeight()
-                        .graphicsLayer { translationX = weekSlideOffsetPx - horizPanPx }
+                        .offset { IntOffset((-gridOffsetPx()).roundToInt(), 0) }
                 ) {
-                    for (i in 0..6) {
-                        val date = weekStart.plusDays(i.toLong())
+                    Spacer(Modifier.width(dayWidth * windowStart))
+                    for (i in windowStart until windowEnd) {
+                        val date = renderStart.plusDays(i.toLong())
                         val isToday = date == today
 
                         Column(
@@ -1189,7 +1469,7 @@ internal fun CalendarWeeklyView(
                     }
                 }
 
-                // Right Clipped Viewport containing the Zoomable 7-Day Grid + Scheduled Events
+                // Right Clipped Viewport containing the Free-Scrolling Day Grid + Scheduled Events
                 Box(
                     Modifier
                         .weight(1f)
@@ -1199,21 +1479,21 @@ internal fun CalendarWeeklyView(
                     Box(
                         Modifier
                             .wrapContentWidth(Alignment.Start, unbounded = true)
-                            .width(dayWidth * 7)
+                            .width(dayWidth * renderDays)
                             .fillMaxHeight()
-                            .graphicsLayer { translationX = weekSlideOffsetPx - horizPanPx }
+                            .offset { IntOffset((-gridOffsetPx()).roundToInt(), 0) }
                             .pointerInput(Unit) {
                                 detectTapGestures(onTap = { onEmptyTap() })
                             }
                     ) {
-                        val todayIdx = ChronoUnit.DAYS.between(weekStart, today).toInt()
+                        val todayIdx = ChronoUnit.DAYS.between(renderStart, today).toInt()
                         val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f)) }
 
                         Canvas(Modifier.fillMaxSize()) {
                             val dh = size.height / 24f
-                            val dw = size.width / 7f
+                            val dw = size.width / renderDays
 
-                            if (todayIdx in 0..6) {
+                            if (todayIdx in 0 until renderDays) {
                                 drawRect(
                                     color = BrandLight.copy(alpha = 0.22f),
                                     topLeft = Offset(todayIdx * dw, 0f),
@@ -1236,7 +1516,7 @@ internal fun CalendarWeeklyView(
                                     pathEffect = dashEffect
                                 )
                             }
-                            for (i in 1..6) {
+                            for (i in 1 until renderDays) {
                                 drawLine(GridLineColor, Offset(i * dw, 0f), Offset(i * dw, size.height), 1.2f)
                             }
                         }
@@ -1247,7 +1527,10 @@ internal fun CalendarWeeklyView(
                         // so resizing any task NEVER causes left/right tasks to swap places!
                         val positionedList = remember(
                             weekTasks,
-                            weekStart,
+                            renderStart,
+                            renderDays,
+                            windowStart,
+                            windowEnd,
                             dragState?.task?.id,
                             dragState?.mode,
                             dragState?.snappedDate,
@@ -1256,7 +1539,8 @@ internal fun CalendarWeeklyView(
                         ) {
                             buildList {
                                 weekTasks.forEachIndexed { index, task ->
-                                    val isThisDragging = dragState?.task?.id == task.id
+                                    val isThisDragging = dragState?.task?.id == task.id &&
+                                        dragState?.task?.date == task.date
                                     val isMovingThis = isThisDragging && dragState?.mode == DragMode.MOVE
                                     val isResizingThis = isThisDragging && (dragState?.mode == DragMode.RESIZE_TOP || dragState?.mode == DragMode.RESIZE_BOTTOM)
 
@@ -1278,7 +1562,7 @@ internal fun CalendarWeeklyView(
                                         task.durationMinutes
                                     }
                                     val duration = displayDur.coerceAtLeast(15)
-                                    val startDayOff = ChronoUnit.DAYS.between(weekStart, displayDate).toInt()
+                                    val startDayOff = ChronoUnit.DAYS.between(renderStart, displayDate).toInt()
                                     val startMinOfDay = displayTime.hour * 60 + displayTime.minute
                                     val absEndMin = startMinOfDay + duration
 
@@ -1295,16 +1579,17 @@ internal fun CalendarWeeklyView(
                                         val segEndMin = (absEndMin - dayBase).coerceAtMost(24 * 60)
                                         val segDur = segEndMin - segStartMin
                                         val segDayOff = startDayOff + dayOffset
-                                        if (segDur > 0 && segDayOff in 0..6) {
+                                        if (segDur > 0 && ((segDayOff in windowStart until windowEnd) || isThisDragging)) {
                                             val savedSegStart = (savedStartMin - dayBase).coerceIn(0, 24 * 60)
                                             val savedSegEnd = (savedAbsEndMin - dayBase).coerceIn(0, 24 * 60)
                                             val useSaved = isResizingThis && savedSegEnd > savedSegStart
                                             add(
                                                 PositionedTask(
-                                                    key = "${task.id}#$dayOffset",
+                                                    key = "${task.id}#$displayDate#$dayOffset",
                                                     task = task,
                                                     originalIndex = index,
                                                     displayDate = displayDate.plusDays(dayOffset.toLong()),
+                                                    occurrenceDate = displayDate,
                                                     displayTime = if (dayOffset == 0) displayTime else LocalTime.MIDNIGHT,
                                                     displayDur = segDur,
                                                     dayOff = segDayOff,
@@ -1330,7 +1615,7 @@ internal fun CalendarWeeklyView(
                         // Build overlapping clusters per day, then order each cluster's columns strictly by originalIndex!
                         val clusterMetaMap = remember(positionedList) {
                             val map = HashMap<String, ChipClusterMeta>(positionedList.size)
-                            for (day in 0..6) {
+                            for (day in 0 until renderDays) {
                                 val dayItems = positionedList
                                     .filter { it.dayOff == day && !it.isMovingThis }
                                     .sortedBy { it.clusterStartMin }
@@ -1378,7 +1663,9 @@ internal fun CalendarWeeklyView(
                                 val idxInCluster = meta?.indexInCluster ?: 0
 
                                 val showHandles = !pt.isMovingThis &&
-                                    ((selectedTaskId == pt.task.id && !pt.isThisDragging) ||
+                                    ((selectedTaskId == pt.task.id &&
+                                        selectedOccurrenceDate == pt.occurrenceDate &&
+                                        !pt.isThisDragging) ||
                                         (pt.isThisDragging && (dragState?.mode == DragMode.RESIZE_TOP || dragState?.mode == DragMode.RESIZE_BOTTOM)))
                                 val showTopHandle = showHandles && pt.isFirstSegment
                                 val showBottomHandle = showHandles && pt.isFinalSegment
@@ -1419,20 +1706,101 @@ internal fun CalendarWeeklyView(
                                         .alpha(chipAlpha)
                                         .zIndex(chipZ)
                                         .absoluteOffset(x = xOffset, y = yDp),
-                                    onTap          = { onTaskTap(pt.task) },
-                                    onHold         = { onTaskHold(pt.task) },
+                                    onTap          = { onTaskTap(pt.task, pt.occurrenceDate) },
+                                    onHold         = { onTaskHold(pt.task, pt.occurrenceDate) },
                                     onMoveStart    = { winPos, grabY -> onMoveStart(pt.task, winPos, grabY, pt.moveShiftMinutes) },
                                     onResizeStart  = { winPos, mode -> onResizeStart(pt.task, winPos, mode) },
                                     onDragDelta    = onDragDelta,
                                     onDragEnd      = onDragEnd
                                 )
+
+                                // ── Duplicate / Delete actions above the top handle ──
+                                if (showTopHandle && !pt.isThisDragging) {
+                                    val actionsW = 156.dp
+                                    val rawActionsX = xOffset + (colW - actionsW) / 2
+                                    val maxActionsX = (dayWidth * renderDays - actionsW).coerceAtLeast(0.dp)
+                                    val actionsY = if (yDp >= 48.dp) yDp - 44.dp else yDp + hDp + 6.dp
+                                    Row(
+                                        Modifier
+                                            .zIndex(44f)
+                                            .absoluteOffset(
+                                                x = rawActionsX.coerceIn(0.dp, maxActionsX),
+                                                y = actionsY
+                                            )
+                                            .size(actionsW, 28.dp)
+                                            .shadow(6.dp, RoundedCornerShape(8.dp))
+                                            .background(CardWhite, RoundedCornerShape(8.dp))
+                                            .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        TaskActionButton(
+                                            label = "Duplicate",
+                                            color = BrandPrimary,
+                                            modifier = Modifier.weight(1f)
+                                        ) { onDuplicateTask(pt.task, pt.occurrenceDate) }
+
+                                        Box(
+                                            Modifier
+                                                .width(1.dp)
+                                                .height(15.dp)
+                                                .background(BorderSubtle)
+                                        )
+
+                                        TaskActionButton(
+                                            label = "Delete",
+                                            color = DangerRed,
+                                            modifier = Modifier.weight(1f)
+                                        ) { onDeleteTask(pt.task, pt.occurrenceDate) }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── Semi-transparent afterimage of the task's original slot ──
+                        dragState?.let { d ->
+                            val originDate = d.task.date
+                            val originTime = d.task.time
+                            if (d.mode == DragMode.MOVE && !d.fromDrawer && originDate != null && originTime != null) {
+                                val originDayOff = ChronoUnit.DAYS.between(renderStart, originDate).toInt()
+                                if (originDayOff in 0 until renderDays) {
+                                    val startMin = originTime.hour * 60 + originTime.minute
+                                    val dur = d.task.durationMinutes.coerceAtLeast(15)
+                                    val yDp = HOUR_HEIGHT * (startMin / 60f)
+                                    val hDp = (HOUR_HEIGHT * dur / 60f).coerceAtLeast(20.dp)
+                                    val ghostColor = Color(d.task.color)
+
+                                    Box(
+                                        Modifier
+                                            .zIndex(24f)
+                                            .absoluteOffset(x = dayWidth * originDayOff + 1.5.dp, y = yDp)
+                                            .size((dayWidth - 3.dp).coerceAtLeast(6.dp), hDp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(ghostColor.copy(alpha = 0.14f))
+                                            .border(
+                                                BorderStroke(1.5.dp, ghostColor.copy(alpha = 0.6f)),
+                                                RoundedCornerShape(6.dp)
+                                            )
+                                            .padding(start = 6.dp, top = 2.dp, end = 3.dp)
+                                    ) {
+                                        Text(
+                                            text = d.task.title,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = TextSecondary.copy(alpha = 0.8f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
 
                         // ── Active Moving Task Chip on Target Day/Time ──────
                         dragState?.let { d ->
                             if (d.mode == DragMode.MOVE && !d.isOverDrawer && d.snappedDate != null && d.snappedTime != null) {
-                                val startDayOff = ChronoUnit.DAYS.between(weekStart, d.snappedDate).toInt()
+                                val startDayOff = ChronoUnit.DAYS.between(renderStart, d.snappedDate).toInt()
                                 val startMin = d.snappedTime.hour * 60 + d.snappedTime.minute
                                 val absEndMin = startMin + d.snappedDuration.coerceAtLeast(15)
                                 val lastDayOffset = (absEndMin - 1) / (24 * 60)
@@ -1440,7 +1808,7 @@ internal fun CalendarWeeklyView(
 
                                 for (dayOffset in 0..lastDayOffset) {
                                     val dayOff = startDayOff + dayOffset
-                                    if (dayOff !in 0..6) continue
+                                    if (dayOff !in 0 until renderDays) continue
                                     val dayBase = dayOffset * 24 * 60
                                     val segStartMin = (startMin - dayBase).coerceAtLeast(0)
                                     val segEndMin = (absEndMin - dayBase).coerceAtMost(24 * 60)
@@ -1504,7 +1872,7 @@ internal fun CalendarWeeklyView(
                         }
 
                         // ── Current-time red line ───────────────────────────
-                        if (todayIdx in 0..6) {
+                        if (todayIdx in 0 until renderDays) {
                             val now = LocalTime.now()
                             val yFrac = now.hour + now.minute / 60f
                             val yDp   = HOUR_HEIGHT * yFrac
@@ -1561,6 +1929,14 @@ private fun CalendarEventChip(
 ) {
     val evtColor = Color(task.color)
     var chipCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    // True only while the finger is held down after the hold delay and the task is
+    // armed for dragging. Resizable-only (selected) state must NOT stay highlighted.
+    var isMoveArmed by remember(task.id) { mutableStateOf(false) }
+    val armedScale by animateFloatAsState(
+        targetValue = if (isMoveArmed) 1.06f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "moveArmedScale"
+    )
 
     val updatedOnTap by rememberUpdatedState(onTap)
     val updatedOnHold by rememberUpdatedState(onHold)
@@ -1572,10 +1948,15 @@ private fun CalendarEventChip(
     Box(
         modifier
             .size(widthDp, heightDp)
+            .graphicsLayer {
+                scaleX = armedScale
+                scaleY = armedScale
+            }
             .onGloballyPositioned { chipCoords = it }
             .pointerInput(task.id) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    isMoveArmed = false
                     val downPos = down.position
                     val holdSlop = viewConfiguration.touchSlop * 1.4f
                     var latestPos = downPos
@@ -1607,68 +1988,90 @@ private fun CalendarEventChip(
                     if (releasedOrMovedEarly == true) {
                         updatedOnTap()
                     } else if (releasedOrMovedEarly == null && !exceededSlopBeforeHold) {
-                        // Held for 300ms: immediately activate resize handles!
+                        // Held for 300ms: immediately activate resize handles and movable highlight!
                         updatedOnHold()
+                        isMoveArmed = true
+                        try {
+                            val coords = chipCoords?.takeIf { it.isAttached }
+                            var lastWindowPos = coords?.localToWindow(latestPos) ?: latestPos
+                            var moveStarted = false
 
-                        val coords = chipCoords?.takeIf { it.isAttached }
-                        var lastWindowPos = coords?.localToWindow(latestPos) ?: latestPos
-                        var moveStarted = false
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                // Consume every move event after 300ms hold so parent verticalScroll never steals the drag!
                                 change.consume()
-                                break
-                            }
-                            // Consume every move event after 300ms hold so parent verticalScroll never steals the drag!
-                            change.consume()
 
-                            val currentCoords = chipCoords?.takeIf { it.isAttached }
-                            val currentWinPos = currentCoords?.localToWindow(change.position)
-                                ?: (lastWindowPos + change.positionChange())
-                            val winDelta = currentWinPos - lastWindowPos
+                                val currentCoords = chipCoords?.takeIf { it.isAttached }
+                                val currentWinPos = currentCoords?.localToWindow(change.position)
+                                    ?: (lastWindowPos + change.positionChange())
+                                val winDelta = currentWinPos - lastWindowPos
 
-                            if (!moveStarted) {
-                                if (allowMove && ((change.position - latestPos).getDistance() > 2f || winDelta.getDistance() > 2f)) {
-                                    moveStarted = true
-                                    updatedOnMoveStart(lastWindowPos, downPos.y)
+                                if (!moveStarted) {
+                                    if (allowMove && ((change.position - latestPos).getDistance() > 2f || winDelta.getDistance() > 2f)) {
+                                        moveStarted = true
+                                        isMoveArmed = false
+                                        updatedOnMoveStart(lastWindowPos, downPos.y)
+                                        lastWindowPos = currentWinPos
+                                        if (winDelta != Offset.Zero) {
+                                            updatedOnDragDelta(winDelta)
+                                        }
+                                    }
+                                } else {
                                     lastWindowPos = currentWinPos
                                     if (winDelta != Offset.Zero) {
                                         updatedOnDragDelta(winDelta)
                                     }
                                 }
-                            } else {
-                                lastWindowPos = currentWinPos
-                                if (winDelta != Offset.Zero) {
-                                    updatedOnDragDelta(winDelta)
-                                }
                             }
-                        }
 
-                        if (moveStarted) {
-                            updatedOnDragEnd()
+                            if (moveStarted) {
+                                updatedOnDragEnd()
+                            }
+                        } finally {
+                            isMoveArmed = false
                         }
                     }
                 }
             }
     ) {
         val isHighlighted = showHandles || isBeingMoved || isBeingResized
+        // Lighter tint only while the task is held and armed for moving. Once the
+        // finger is released the task is merely resizable again and returns to normal.
+        val draggableTint = if (isMoveArmed) lerp(evtColor, Color.White, 0.30f) else evtColor
+        val fillAlpha = when {
+            isMoveArmed -> 0.55f
+            isHighlighted -> 0.24f
+            else -> 0.15f
+        }
 
         Box(
             Modifier
                 .fillMaxSize()
                 .shadow(
-                    elevation = if (isBeingMoved) 8.dp else if (isHighlighted) 4.dp else 0.dp,
+                    elevation = when {
+                        isBeingMoved -> 8.dp
+                        isMoveArmed -> 6.dp
+                        isHighlighted -> 4.dp
+                        else -> 0.dp
+                    },
                     shape = RoundedCornerShape(6.dp)
                 )
                 .clip(RoundedCornerShape(6.dp))
                 .background(CardWhite)
-                .background(evtColor.copy(alpha = if (isHighlighted) 0.24f else 0.15f))
+                .background(draggableTint.copy(alpha = fillAlpha))
                 .border(
                     BorderStroke(
-                        width = if (isHighlighted) 1.8.dp else 1.dp,
-                        color = if (isHighlighted) evtColor else evtColor.copy(alpha = 0.4f)
+                        width = when {
+                            isMoveArmed -> 2.2.dp
+                            isHighlighted -> 1.8.dp
+                            else -> 1.dp
+                        },
+                        color = if (isHighlighted) draggableTint else draggableTint.copy(alpha = 0.4f)
                     ),
                     RoundedCornerShape(6.dp)
                 )
@@ -1677,7 +2080,7 @@ private fun CalendarEventChip(
                 Modifier
                     .fillMaxHeight()
                     .width(3.dp)
-                    .background(evtColor)
+                    .background(draggableTint)
             )
 
             Column(
@@ -1685,16 +2088,23 @@ private fun CalendarEventChip(
                     .fillMaxSize()
                     .padding(start = 5.dp, top = 2.dp, end = 2.dp, bottom = 2.dp)
             ) {
-                Text(
-                    text = task.title,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
-                    maxLines = if (heightDp > 40.dp) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                    lineHeight = 11.5.sp,
-                    textDecoration = if (task.isCompleted) TextDecoration.LineThrough else null
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = task.title,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        maxLines = if (heightDp > 40.dp) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = 11.5.sp,
+                        textDecoration = if (task.isCompleted) TextDecoration.LineThrough else null,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (task.repeat.isRepeating && !isContinuation) {
+                        Spacer(Modifier.width(2.dp))
+                        RepeatIcon(tint = draggableTint, modifier = Modifier.size(9.dp))
+                    }
+                }
                 if (heightDp > 28.dp && task.time != null) {
                     val endTime = task.time.plusMinutes(task.durationMinutes.toLong())
                     Text(
@@ -1706,7 +2116,7 @@ private fun CalendarEventChip(
                         },
                         fontSize = 8.5.sp,
                         fontWeight = FontWeight.Medium,
-                        color = evtColor,
+                        color = draggableTint,
                         maxLines = 1,
                         overflow = TextOverflow.Clip
                     )
@@ -2118,11 +2528,25 @@ private fun DrawerTaskCard(
                 textDecoration = if (task.isCompleted) TextDecoration.LineThrough else null,
                 fontWeight = FontWeight.Medium
             )
-            Text(
-                text = "${task.durationMinutes}m",
-                fontSize = 10.5.sp,
-                color = TextSecondary
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "${task.durationMinutes}m",
+                    fontSize = 10.5.sp,
+                    color = TextSecondary
+                )
+                if (task.repeat.isRepeating) {
+                    Spacer(Modifier.width(5.dp))
+                    RepeatIcon(tint = TextSecondary, modifier = Modifier.size(9.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = task.repeat.shortLabel(),
+                        fontSize = 10.5.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
 
         // Delete button
@@ -2142,9 +2566,11 @@ private fun DrawerTaskCard(
 @Composable
 private fun MinimalTaskSheet(
     task: Task,
+    occurrenceDate: LocalDate?,
+    initialCompleted: Boolean,
     isNew: Boolean,
     onDismiss: () -> Unit,
-    onSave: (title: String, desc: String, color: Long, duration: Int, isCompleted: Boolean) -> Unit,
+    onSave: (title: String, desc: String, color: Long, duration: Int, isCompleted: Boolean, repeat: RepeatRule) -> Unit,
     onUnschedule: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -2153,7 +2579,8 @@ private fun MinimalTaskSheet(
     var desc        by remember(task.id) { mutableStateOf(task.description) }
     var color       by remember(task.id) { mutableLongStateOf(task.color) }
     var duration    by remember(task.id) { mutableIntStateOf(task.durationMinutes) }
-    var isCompleted by remember(task.id) { mutableStateOf(task.isCompleted) }
+    var isCompleted by remember(task.id) { mutableStateOf(initialCompleted) }
+    var repeat      by remember(task.id) { mutableStateOf(task.repeat) }
 
     val activeColor = Color(color)
     val sheetSelectionColors = remember(color) {
@@ -2166,7 +2593,7 @@ private fun MinimalTaskSheet(
     ModalBottomSheet(
         onDismissRequest = {
             if (!isNew && title.isNotBlank()) {
-                onSave(title.trim(), desc.trim(), color, duration, isCompleted)
+                onSave(title.trim(), desc.trim(), color, duration, isCompleted, repeat)
             } else {
                 onDismiss()
             }
@@ -2184,6 +2611,7 @@ private fun MinimalTaskSheet(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp)
             ) {
@@ -2250,7 +2678,8 @@ private fun MinimalTaskSheet(
                 }
 
                 // ── Schedule Pill (if scheduled on calendar) ────────────────
-                if (task.date != null && task.time != null) {
+                val shownDate = occurrenceDate ?: task.date
+                if (shownDate != null && task.time != null) {
                     Spacer(Modifier.height(10.dp))
                     val endTime = task.time.plusMinutes(duration.toLong())
                     Row(
@@ -2260,7 +2689,7 @@ private fun MinimalTaskSheet(
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            "${task.date.format(FMT_DAY_DATE)} · ${task.time.format(FMT_TIME_AMPM)} – ${endTime.format(FMT_TIME_AMPM)}",
+                            "${shownDate.format(FMT_DAY_DATE)} · ${task.time.format(FMT_TIME_AMPM)} – ${endTime.format(FMT_TIME_AMPM)}",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = TextSecondary,
@@ -2339,6 +2768,107 @@ private fun MinimalTaskSheet(
 
                 Spacer(Modifier.height(16.dp))
 
+                // ── Repeat Rules ────────────────────────────────────────────
+                Text(
+                    "Repeat",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMuted
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    RepeatChip(
+                        label = "Never",
+                        selected = repeat.frequency == RepeatFrequency.NONE,
+                        accent = activeColor
+                    ) { repeat = RepeatRule.Never }
+
+                    RepeatChip(
+                        label = "Daily",
+                        selected = repeat.frequency == RepeatFrequency.DAILY,
+                        accent = activeColor
+                    ) { repeat = RepeatRule(RepeatFrequency.DAILY) }
+
+                    RepeatChip(
+                        label = "Weekly",
+                        selected = repeat.frequency == RepeatFrequency.WEEKLY && repeat.daysOfWeek.isEmpty(),
+                        accent = activeColor
+                    ) { repeat = RepeatRule(RepeatFrequency.WEEKLY) }
+
+                    RepeatChip(
+                        label = "Monthly",
+                        selected = repeat.frequency == RepeatFrequency.MONTHLY,
+                        accent = activeColor
+                    ) { repeat = RepeatRule(RepeatFrequency.MONTHLY) }
+
+                    RepeatChip(
+                        label = "Yearly",
+                        selected = repeat.frequency == RepeatFrequency.YEARLY,
+                        accent = activeColor
+                    ) { repeat = RepeatRule(RepeatFrequency.YEARLY) }
+
+                    RepeatChip(
+                        label = "Custom",
+                        selected = repeat.isCustomWeekly,
+                        accent = activeColor
+                    ) {
+                        val seedDay = (occurrenceDate ?: task.date)?.dayOfWeek ?: LocalDate.now().dayOfWeek
+                        val days = repeat.daysOfWeek.ifEmpty { setOf(seedDay) }
+                        repeat = RepeatRule(RepeatFrequency.WEEKLY, 1, days)
+                    }
+                }
+
+                if (repeat.isCustomWeekly) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Repeat every week on",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        DayOfWeek.entries.forEach { day ->
+                            val selected = day in repeat.daysOfWeek
+                            RepeatChip(
+                                label = day.name.lowercase().take(3).replaceFirstChar { it.uppercase() },
+                                selected = selected,
+                                accent = activeColor
+                            ) {
+                                if (selected && repeat.daysOfWeek.size == 1) return@RepeatChip
+                                val next = if (selected) repeat.daysOfWeek - day else repeat.daysOfWeek + day
+                                repeat = repeat.copy(frequency = RepeatFrequency.WEEKLY, daysOfWeek = next)
+                            }
+                        }
+                    }
+                }
+
+                if (repeat.isRepeating) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RepeatIcon(tint = activeColor, modifier = Modifier.size(11.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            repeat.label(),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextSecondary
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
                 // ── Color Dots + Save Button Row ────────────────────────────
                 Row(
                     Modifier.fillMaxWidth(),
@@ -2367,7 +2897,13 @@ private fun MinimalTaskSheet(
                     Button(
                         onClick = {
                             val finalTitle = title.trim().ifEmpty { "New Task" }
-                            onSave(finalTitle, desc.trim(), color, duration, isCompleted)
+                            val finalRepeat = when {
+                                repeat.frequency == RepeatFrequency.NONE -> RepeatRule.Never
+                                repeat.frequency != RepeatFrequency.WEEKLY ->
+                                    repeat.copy(interval = 1, daysOfWeek = emptySet())
+                                else -> repeat.copy(interval = 1)
+                            }
+                            onSave(finalTitle, desc.trim(), color, duration, isCompleted, finalRepeat)
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = activeColor,
@@ -2391,8 +2927,193 @@ private fun MinimalTaskSheet(
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Repeat Controls
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+@Composable
+private fun RepeatChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) accent else BgSurface)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.White else TextSecondary,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun TaskActionButton(
+    label: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = color,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun DeleteRepeatDialog(
+    onDeleteThis: () -> Unit,
+    onDeleteFollowing: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CardWhite,
+            tonalElevation = 0.dp
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 340.dp)
+                    .padding(horizontal = 20.dp, vertical = 18.dp)
+            ) {
+                Text(
+                    "Delete repeating task",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "This task repeats. Do you want to delete only this occurrence, or this and all following occurrences?",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = TextSecondary
+                )
+                Spacer(Modifier.height(14.dp))
+                DeleteDialogOption("This task only", TextPrimary, onDeleteThis)
+                DeleteDialogOption("This and following tasks", DangerRed, onDeleteFollowing)
+                Spacer(Modifier.height(2.dp))
+                DeleteDialogOption("Cancel", TextMuted, onDismiss)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RepeatMoveDialog(
+    onOnlyThis: () -> Unit,
+    onThisAndFollowing: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Dialog(onDismissRequest = onCancel) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CardWhite,
+            tonalElevation = 0.dp
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 340.dp)
+                    .padding(horizontal = 20.dp, vertical = 18.dp)
+            ) {
+                Text(
+                    "Move repeating task",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Do you want to change the time only for this occurrence, or for this and all following occurrences?",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = TextSecondary
+                )
+                Spacer(Modifier.height(14.dp))
+                DeleteDialogOption("This task only", TextPrimary, onOnlyThis)
+                DeleteDialogOption("This and following tasks", BrandPrimary, onThisAndFollowing)
+                Spacer(Modifier.height(2.dp))
+                DeleteDialogOption("Cancel", TextMuted, onCancel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteDialogOption(label: String, color: Color, onClick: () -> Unit) {
+    Text(
+        text = label,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = color,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 11.dp)
+    )
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Lightweight Canvas Icons (Replaces 30MB material-icons-extended library!)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+@Composable
+private fun RepeatIcon(tint: Color, modifier: Modifier = Modifier.size(12.dp)) {
+    Canvas(modifier) {
+        val stroke = 1.5.dp.toPx()
+        val inset = 1.4.dp.toPx()
+        val d = (size.minDimension - inset * 2).coerceAtLeast(1f)
+        val topLeft = Offset((size.width - d) / 2f, (size.height - d) / 2f)
+        drawArc(
+            color = tint,
+            startAngle = 30f,
+            sweepAngle = 300f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = Size(d, d),
+            style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val r = d / 2f
+        val endRad = Math.toRadians(330.0)
+        val px = cx + (r * cos(endRad)).toFloat()
+        val py = cy + (r * sin(endRad)).toFloat()
+        val tx = (-sin(endRad)).toFloat()
+        val ty = cos(endRad).toFloat()
+        val nx = -ty
+        val ny = tx
+        val h = 2.7.dp.toPx()
+        val w = 1.5.dp.toPx()
+        val head = Path().apply {
+            moveTo(px + tx * h, py + ty * h)
+            lineTo(px + nx * w, py + ny * w)
+            lineTo(px - nx * w, py - ny * w)
+            close()
+        }
+        drawPath(head, tint)
+    }
+}
+
 @Composable
 private fun ChevronIcon(isLeft: Boolean, tint: Color, modifier: Modifier = Modifier.size(18.dp)) {
     Canvas(modifier) {

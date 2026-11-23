@@ -12,7 +12,17 @@ data class Task(
     val description: String = "",
     val date: LocalDate? = null,
     val time: LocalTime? = null,
-    val durationMinutes: Int = 60,
+    val durationMinutes: Int = 15,
     val color: Long = 0xFF4285F4,  // Google Blue default
-    val isCompleted: Boolean = false
-)
+    val isCompleted: Boolean = false,
+    val repeat: RepeatRule = RepeatRule.Never,
+    /** Last date (inclusive) on which this series repeats. Null means it never ends. */
+    val repeatUntil: LocalDate? = null,
+    /** Individual occurrence dates removed from the series ("this task only" deletes). */
+    val excludedDates: List<LocalDate> = emptyList(),
+    /** Completed occurrence dates for a repeating series. */
+    val completedDates: List<LocalDate> = emptyList()
+) {
+    fun isCompletedOn(date: LocalDate): Boolean =
+        if (repeat.isRepeating) date in completedDates else isCompleted
+}

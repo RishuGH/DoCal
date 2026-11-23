@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rishugh.docal.data.TaskRepository
+import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
+import java.util.UUID
 
 class TaskViewModel(application: Application? = null) : AndroidViewModel(application ?: Application()) {
     private val repository = TaskRepository(application)
@@ -43,25 +45,42 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         selectedTaskId.value = taskId
     }
 
-    fun addTask(title: String, description: String = "", color: Long = 0xFF4285F4, durationMinutes: Int = 60) {
+    fun addTask(
+        title: String,
+        description: String = "",
+        color: Long = 0xFF4285F4,
+        durationMinutes: Int = 15,
+        repeat: RepeatRule = RepeatRule.Never
+    ) {
         if (title.isBlank()) return
         val updated = _tasks.value + Task(
             title = title,
             description = description,
             color = color,
-            durationMinutes = durationMinutes
+            durationMinutes = durationMinutes,
+            repeat = repeat
         )
         _tasks.value = updated
         repository.saveTasks(updated)
     }
 
-    fun updateTask(taskId: String, title: String, description: String, color: Long, durationMinutes: Int) {
+    fun updateTask(
+        taskId: String,
+        title: String,
+        description: String,
+        color: Long,
+        durationMinutes: Int,
+        repeat: RepeatRule = RepeatRule.Never
+    ) {
         val updated = _tasks.value.map {
             if (it.id == taskId) it.copy(
                 title = title,
                 description = description,
                 color = color,
-                durationMinutes = durationMinutes
+                durationMinutes = durationMinutes,
+                repeat = repeat,
+                // Editing the repeat rule renews a previously truncated series.
+                repeatUntil = if (repeat == it.repeat) it.repeatUntil else null
             ) else it
         }
         _tasks.value = updated
@@ -100,6 +119,112 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         repository.saveTasks(updated)
     }
 
+    fun toggleOccurrenceComplete(taskId: String, occurrenceDate: LocalDate) {
+        val updated = _tasks.value.map { task ->
+            if (task.id != taskId) task else {
+                val completed = task.completedDates.toMutableSet()
+                if (!completed.add(occurrenceDate)) completed.remove(occurrenceDate)
+                task.copy(completedDates = completed.sorted())
+            }
+        }
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    /** Removes a single occurrence from a repeating series without touching the rest. */
+    fun deleteOccurrence(taskId: String, occurrenceDate: LocalDate) {
+        val updated = _tasks.value.map { task ->
+            if (task.id != taskId) task else task.copy(
+                excludedDates = (task.excludedDates + occurrenceDate).distinct().sorted(),
+                completedDates = task.completedDates - occurrenceDate
+            )
+        }
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    /** Deletes an occurrence and every occurrence after it in the series. */
+    fun deleteOccurrenceAndFollowing(taskId: String, occurrenceDate: LocalDate) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        val anchor = task.date
+        if (anchor == null || occurrenceDate <= anchor) {
+            deleteTask(taskId)
+            return
+        }
+        val updated = _tasks.value.map {
+            if (it.id == taskId) it.copy(repeatUntil = occurrenceDate.minusDays(1)) else it
+        }
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    /**
+     * Moves only one occurrence of a repeating series: the date is removed from the
+     * series and a detached, non-repeating copy is placed at the new slot.
+     */
+    fun moveOccurrenceOnly(
+        taskId: String,
+        occurrenceDate: LocalDate,
+        newDate: LocalDate,
+        newTime: LocalTime
+    ) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        val updatedTask = task.copy(
+            excludedDates = (task.excludedDates + occurrenceDate).distinct().sorted(),
+            completedDates = task.completedDates - occurrenceDate
+        )
+        val detached = task.copy(
+            id = UUID.randomUUID().toString(),
+            date = newDate,
+            time = newTime,
+            isCompleted = task.isCompletedOn(occurrenceDate),
+            repeat = RepeatRule.Never,
+            repeatUntil = null,
+            excludedDates = emptyList(),
+            completedDates = emptyList()
+        )
+        val updated = _tasks.value.map { if (it.id == taskId) updatedTask else it } + detached
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    /**
+     * Moves an occurrence and all following occurrences. The original series is
+     * truncated before [occurrenceDate] and a new series continues from the new slot.
+     */
+    fun moveOccurrenceAndFollowing(
+        taskId: String,
+        occurrenceDate: LocalDate,
+        newDate: LocalDate,
+        newTime: LocalTime
+    ) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        val anchor = task.date ?: return
+
+        if (occurrenceDate <= anchor) {
+            val updated = _tasks.value.map {
+                if (it.id == taskId) it.copy(date = newDate, time = newTime) else it
+            }
+            _tasks.value = updated
+            repository.saveTasks(updated)
+            return
+        }
+
+        val lastKeptDate = listOfNotNull(occurrenceDate.minusDays(1), task.repeatUntil).minOrNull()
+        val truncated = task.copy(repeatUntil = lastKeptDate)
+        val continuation = task.copy(
+            id = UUID.randomUUID().toString(),
+            date = newDate,
+            time = newTime,
+            repeatUntil = task.repeatUntil,
+            excludedDates = task.excludedDates.filter { it < occurrenceDate },
+            completedDates = task.completedDates.filter { it < occurrenceDate }
+        )
+        val updated = _tasks.value.map { if (it.id == taskId) truncated else it } + continuation
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
     fun reorderTask(taskId: String, toIndex: Int) {
         val currentTasks = _tasks.value.toMutableList()
         val task = currentTasks.find { it.id == taskId } ?: return
@@ -132,6 +257,26 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
     fun deleteTask(taskId: String) {
         if (selectedTaskId.value == taskId) selectedTaskId.value = null
         val updated = _tasks.value.filterNot { it.id == taskId }
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    /**
+     * Creates an independent copy of the shown occurrence at the same slot.
+     * Repeating chains are intentionally flattened so no duplicate series is created.
+     */
+    fun duplicateTask(taskId: String, occurrenceDate: LocalDate? = null) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        val copy = task.copy(
+            id = UUID.randomUUID().toString(),
+            date = occurrenceDate ?: task.date,
+            isCompleted = if (occurrenceDate != null) task.isCompletedOn(occurrenceDate) else task.isCompleted,
+            repeat = RepeatRule.Never,
+            repeatUntil = null,
+            excludedDates = emptyList(),
+            completedDates = emptyList()
+        )
+        val updated = _tasks.value + copy
         _tasks.value = updated
         repository.saveTasks(updated)
     }
