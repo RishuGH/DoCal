@@ -2,6 +2,7 @@ package com.rishugh.docal.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.rishugh.docal.model.Goal
 import com.rishugh.docal.model.RepeatFrequency
 import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
@@ -26,6 +27,9 @@ class TaskRepository(context: Context? = null) {
 
     @Volatile
     private var inMemoryTasks: List<Task>? = null
+
+    @Volatile
+    private var inMemoryGoals: List<Goal>? = null
 
     fun getTasks(): List<Task> {
         inMemoryTasks?.let { return it }
@@ -60,6 +64,62 @@ class TaskRepository(context: Context? = null) {
         }
     }
 
+    fun getGoals(): List<Goal> {
+        inMemoryGoals?.let { return it }
+        if (appContext == null) {
+            inMemoryGoals = emptyList()
+            return emptyList()
+        }
+        val p = prefs ?: return emptyList<Goal>().also { inMemoryGoals = it }
+        val json = p.getString(KEY_GOALS, null)
+        if (json.isNullOrBlank()) {
+            inMemoryGoals = emptyList()
+            return emptyList()
+        }
+        val parsed = try {
+            parseGoalsJson(json)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        inMemoryGoals = parsed
+        return parsed
+    }
+
+    fun saveGoals(goals: List<Goal>) {
+        inMemoryGoals = goals
+        if (appContext == null) return
+        ioScope.launch {
+            prefs?.edit()?.putString(KEY_GOALS, serializeGoalsJson(goals))?.apply()
+        }
+    }
+
+    private fun parseGoalsJson(json: String): List<Goal> {
+        val arr = JSONArray(json)
+        val count = arr.length()
+        val result = ArrayList<Goal>(count)
+        for (i in 0 until count) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").ifEmpty { UUID.randomUUID().toString() }
+            val title = obj.optString("title", "")
+            if (title.isBlank()) continue
+            val color = obj.optLong("color", 0xFF4F46E5L)
+            result.add(Goal(id = id, title = title, color = color))
+        }
+        return result
+    }
+
+    private fun serializeGoalsJson(goals: List<Goal>): String {
+        val arr = JSONArray()
+        for (goal in goals) {
+            val obj = JSONObject()
+            obj.put("id", goal.id)
+            obj.put("title", goal.title)
+            obj.put("color", goal.color)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
     private fun parseTasksJson(json: String): List<Task> {
         val arr = JSONArray(json)
         val count = arr.length()
@@ -75,6 +135,8 @@ class TaskRepository(context: Context? = null) {
             val time = if (timeStr.isNotEmpty()) runCatching { LocalTime.parse(timeStr) }.getOrNull() else null
             val durationMinutes = obj.optInt("durationMinutes", 15).coerceAtLeast(15)
             val color = obj.optLong("color", 0xFF4285F4L)
+            val goalIdStr = if (obj.isNull("goalId")) "" else obj.optString("goalId", "")
+            val goalId = goalIdStr.ifEmpty { null }
             val isCompleted = obj.optBoolean("isCompleted", false)
 
             val repeatObj = obj.optJSONObject("repeat")
@@ -113,6 +175,7 @@ class TaskRepository(context: Context? = null) {
                     time = time,
                     durationMinutes = durationMinutes,
                     color = color,
+                    goalId = goalId,
                     isCompleted = isCompleted,
                     repeat = repeat,
                     repeatUntil = repeatUntil,
@@ -147,6 +210,7 @@ class TaskRepository(context: Context? = null) {
             if (task.time != null) obj.put("time", task.time.toString())
             obj.put("durationMinutes", task.durationMinutes)
             obj.put("color", task.color)
+            if (task.goalId != null) obj.put("goalId", task.goalId)
             obj.put("isCompleted", task.isCompleted)
 
             val repeatObj = JSONObject()
@@ -202,5 +266,6 @@ class TaskRepository(context: Context? = null) {
 
     companion object {
         private const val KEY_TASKS = "tasks_list_v5"
+        private const val KEY_GOALS = "goals_list_v1"
     }
 }

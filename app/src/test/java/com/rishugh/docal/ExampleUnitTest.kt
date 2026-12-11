@@ -184,4 +184,44 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun viewModel_goalsAndTaskAssignment_updatesGoalIdAndColor() {
+        val vm = TaskViewModel(null)
+
+        // Quick-add task defaults to Unorganised (goalId == null)
+        vm.addTask(title = "Unorganised Task", color = 0xFF4F46E5L)
+        val unorgTask = vm.tasks.value.first { it.title == "Unorganised Task" }
+        assertNull(unorgTask.goalId)
+
+        // Add two goals with distinct titles and colors
+        val fitnessGoal = vm.addGoal(title = "Fitness", color = 0xFF10B981L)
+        val studyGoal = vm.addGoal(title = "Study", color = 0xFFF59E0BL)
+        assertNotNull(fitnessGoal)
+        assertNotNull(studyGoal)
+        assertEquals(2, vm.goals.value.size)
+
+        // Drag/assign unorganised task into Fitness goal -> goalId and color update to Fitness goal
+        vm.assignTaskToGoal(unorgTask.id, fitnessGoal!!.id)
+        val movedToFitness = vm.tasks.value.first { it.id == unorgTask.id }
+        assertEquals(fitnessGoal.id, movedToFitness.goalId)
+        assertEquals(0xFF10B981L, movedToFitness.color)
+
+        // Drag/assign task from Fitness goal into Study goal -> goalId and color update to Study goal
+        vm.assignTaskToGoal(unorgTask.id, studyGoal!!.id)
+        val movedToStudy = vm.tasks.value.first { it.id == unorgTask.id }
+        assertEquals(studyGoal.id, movedToStudy.goalId)
+        assertEquals(0xFFF59E0BL, movedToStudy.color)
+
+        // Drag/assign task back to Unorganised section -> goalId becomes null
+        vm.assignTaskToGoal(unorgTask.id, null)
+        val movedBackToUnorg = vm.tasks.value.first { it.id == unorgTask.id }
+        assertNull(movedBackToUnorg.goalId)
+
+        // Add a task directly to Fitness goal via its + button
+        vm.addTask(title = "Morning Run", color = fitnessGoal.color, goalId = fitnessGoal.id)
+        val directGoalTask = vm.tasks.value.first { it.title == "Morning Run" }
+        assertEquals(fitnessGoal.id, directGoalTask.goalId)
+        assertEquals(fitnessGoal.color, directGoalTask.color)
+    }
 }

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rishugh.docal.data.TaskRepository
+import com.rishugh.docal.model.Goal
 import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,9 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
     private val _tasks = MutableStateFlow<List<Task>>(emptyList())
     val tasks: StateFlow<List<Task>> = _tasks.asStateFlow()
 
+    private val _goals = MutableStateFlow<List<Goal>>(emptyList())
+    val goals: StateFlow<List<Goal>> = _goals.asStateFlow()
+
     val currentWeekStart = MutableStateFlow(LocalDate.now().with(DayOfWeek.MONDAY))
     val isDrawerOpen = MutableStateFlow(false)
     val selectedTaskId = MutableStateFlow<String?>(null)
@@ -31,10 +35,13 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
     init {
         if (application == null) {
             _tasks.value = repository.getTasks()
+            _goals.value = repository.getGoals()
         } else {
             viewModelScope.launch(Dispatchers.IO) {
-                val loaded = repository.getTasks()
-                _tasks.value = loaded
+                val loadedTasks = repository.getTasks()
+                val loadedGoals = repository.getGoals()
+                _tasks.value = loadedTasks
+                _goals.value = loadedGoals
             }
         }
     }
@@ -43,18 +50,46 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         selectedTaskId.value = taskId
     }
 
+    fun addGoal(title: String, color: Long): Goal? {
+        val trimmed = title.trim()
+        if (trimmed.isBlank()) return null
+        val goal = Goal(title = trimmed, color = color)
+        val updated = _goals.value + goal
+        _goals.value = updated
+        repository.saveGoals(updated)
+        return goal
+    }
+
+    fun deleteGoal(goalId: String) {
+        val updatedGoals = _goals.value.filterNot { it.id == goalId }
+        _goals.value = updatedGoals
+        repository.saveGoals(updatedGoals)
+        val updatedTasks = _tasks.value.map {
+            if (it.goalId == goalId) it.copy(goalId = null) else it
+        }
+        _tasks.value = updatedTasks
+        repository.saveTasks(updatedTasks)
+    }
+
     fun addTask(
         title: String,
         description: String = "",
         color: Long = 0xFF4285F4,
         durationMinutes: Int = 15,
-        repeat: RepeatRule = RepeatRule.Never
+        repeat: RepeatRule = RepeatRule.Never,
+        goalId: String? = null
     ) {
         if (title.isBlank()) return
+        val resolvedColor = if (goalId != null) {
+            _goals.value.find { it.id == goalId }?.color ?: color
+        } else {
+            color
+        }
         val updated = _tasks.value + Task(
-            title = title,
+            title = title.trim(),
             description = description,
-            color = color,
+            color = resolvedColor,
+            goalId = goalId,
             durationMinutes = durationMinutes,
             repeat = repeat
         )
@@ -221,6 +256,48 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         val updated = _tasks.value.map { if (it.id == taskId) truncated else it } + continuation
         _tasks.value = updated
         repository.saveTasks(updated)
+    }
+
+    fun assignTaskToGoal(taskId: String, goalId: String?, targetIndexInSection: Int? = null) {
+        val currentTasks = _tasks.value
+        val task = currentTasks.find { it.id == taskId } ?: return
+        val goalColor = if (goalId != null) {
+            _goals.value.find { it.id == goalId }?.color
+        } else null
+        val updatedTask = task.copy(
+            date = null,
+            time = null,
+            goalId = goalId,
+            color = goalColor ?: task.color
+        )
+        if (targetIndexInSection == null) {
+            val withoutTask = currentTasks.filterNot { it.id == taskId }
+            val updated = withoutTask + updatedTask
+            _tasks.value = updated
+            repository.saveTasks(updated)
+        } else {
+            val sectionTasks = currentTasks.filter { it.date == null && it.goalId == goalId && it.id != taskId }.toMutableList()
+            val safeIdx = targetIndexInSection.coerceIn(0, sectionTasks.size)
+            sectionTasks.add(safeIdx, updatedTask)
+            val result = ArrayList<Task>(currentTasks.size)
+            var insertedSection = false
+            for (t in currentTasks) {
+                if (t.id == taskId) continue
+                if (t.date == null && t.goalId == goalId) {
+                    if (!insertedSection) {
+                        result.addAll(sectionTasks)
+                        insertedSection = true
+                    }
+                } else {
+                    result.add(t)
+                }
+            }
+            if (!insertedSection) {
+                result.addAll(sectionTasks)
+            }
+            _tasks.value = result
+            repository.saveTasks(result)
+        }
     }
 
     fun reorderTask(taskId: String, toIndex: Int) {

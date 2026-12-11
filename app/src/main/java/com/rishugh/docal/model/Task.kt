@@ -6,6 +6,13 @@ import java.time.LocalTime
 import java.util.UUID
 
 @Immutable
+data class Goal(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val color: Long = 0xFF4F46E5L
+)
+
+@Immutable
 data class Task(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -14,6 +21,7 @@ data class Task(
     val time: LocalTime? = null,
     val durationMinutes: Int = 15,
     val color: Long = 0xFF4285F4,  // Google Blue default
+    val goalId: String? = null,
     val isCompleted: Boolean = false,
     val repeat: RepeatRule = RepeatRule.Never,
     /** Last date (inclusive) on which this series repeats. Null means it never ends. */

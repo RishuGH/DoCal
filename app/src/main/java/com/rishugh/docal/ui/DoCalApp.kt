@@ -22,6 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -61,6 +63,7 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rishugh.docal.model.Goal
 import com.rishugh.docal.model.RepeatFrequency
 import com.rishugh.docal.model.RepeatRule
 import com.rishugh.docal.model.Task
@@ -91,6 +94,7 @@ private val TIME_COL_WIDTH     = 44.dp
 private val DAY_HEADER_HEIGHT  = 56.dp
 private val RESIZE_HANDLE_ZONE = 18.dp
 private const val HOLD_DURATION_MS = 300L
+internal const val SECTION_UNORGANISED = "__unorganised__"
 
 // Free-flowing horizontal timeline: render a wide strip of days and translate it
 // continuously so the viewport can straddle two weeks (e.g. 5 days + 2 days).
@@ -237,7 +241,8 @@ internal data class DragState(
     val originDuration: Int = task.durationMinutes,
     val moveShiftMinutes: Int = 0,
     val fromDrawer: Boolean = task.date == null,
-    val isOverDrawer: Boolean = task.date == null
+    val isOverDrawer: Boolean = task.date == null,
+    val targetSectionId: String? = null
 )
 
 @Immutable
@@ -255,6 +260,7 @@ private data class RepeatMoveRequest(
 @Composable
 fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
     val tasks          by viewModel.tasks.collectAsState()
+    val goals          by viewModel.goals.collectAsState()
     val weekStart      by viewModel.currentWeekStart.collectAsState()
     val isDrawerOpen   by viewModel.isDrawerOpen.collectAsState()
     val selectedTaskId by viewModel.selectedTaskId.collectAsState()
@@ -377,10 +383,11 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
         }
     }
 
-    var drag           by remember { mutableStateOf<DragState?>(null) }
-    var viewportBounds by remember { mutableStateOf<Rect?>(null) }
-    var rootCoords     by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val itemBoundsMap  = remember { mutableStateMapOf<String, Rect>() }
+    var drag             by remember { mutableStateOf<DragState?>(null) }
+    var viewportBounds   by remember { mutableStateOf<Rect?>(null) }
+    var rootCoords       by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val itemBoundsMap    = remember { mutableStateMapOf<String, Rect>() }
+    val sectionBoundsMap = remember { mutableStateMapOf<String, Rect>() }
 
     var activeSheetTask by remember { mutableStateOf<Task?>(null) }
     var activeSheetOccurrenceDate by remember { mutableStateOf<LocalDate?>(null) }
@@ -531,6 +538,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
         } else {
             null to null
         }
+        val initialSection = if (fromDrawer) (task.goalId ?: SECTION_UNORGANISED) else null
         drag = DragState(
             task = task,
             mode = DragMode.MOVE,
@@ -545,7 +553,8 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
             originDuration = task.durationMinutes,
             moveShiftMinutes = moveShiftMinutes,
             fromDrawer = fromDrawer,
-            isOverDrawer = fromDrawer && isDrawerOpen
+            isOverDrawer = fromDrawer && isDrawerOpen,
+            targetSectionId = initialSection
         )
     }
 
@@ -584,34 +593,44 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                     val inDrawerArea = isDrawerOpen && localPos.x >= (rootW - drawerPx)
 
                     if (inDrawerArea) {
-                        val unscheduled = tasks.filter { it.date == null }
-                        if (unscheduled.isNotEmpty()) {
-                            var targetIdx: Int? = null
-                            unscheduled.forEachIndexed { index, item ->
-                                val b = itemBoundsMap[item.id]
-                                if (b != null && newPos.y in b.top..b.bottom) {
-                                    targetIdx = index
+                        val validSections = buildList {
+                            add(SECTION_UNORGANISED)
+                            goals.forEach { add(it.id) }
+                        }
+                        var hoveredSection: String? = null
+                        for (secId in validSections) {
+                            val b = sectionBoundsMap[secId] ?: continue
+                            if (newPos.y in b.top..b.bottom) {
+                                hoveredSection = secId
+                                break
+                            }
+                        }
+                        if (hoveredSection == null) {
+                            val maxGapPx = with(density) { 40.dp.toPx() }
+                            var bestDist = Float.MAX_VALUE
+                            for (secId in validSections) {
+                                val b = sectionBoundsMap[secId] ?: continue
+                                val dist = when {
+                                    newPos.y < b.top -> b.top - newPos.y
+                                    newPos.y > b.bottom -> newPos.y - b.bottom
+                                    else -> 0f
+                                }
+                                if (dist <= maxGapPx && dist < bestDist) {
+                                    bestDist = dist
+                                    hoveredSection = secId
                                 }
                             }
-                            if (targetIdx == null) {
-                                val firstBounds = unscheduled.firstOrNull()?.let { itemBoundsMap[it.id] }
-                                val lastBounds  = unscheduled.lastOrNull()?.let { itemBoundsMap[it.id] }
-                                if (firstBounds != null && newPos.y < firstBounds.top) targetIdx = 0
-                                else if (lastBounds != null && newPos.y > lastBounds.bottom) targetIdx = unscheduled.lastIndex
-                            }
-                            targetIdx?.let { idx ->
-                                val currentIdx = unscheduled.indexOfFirst { it.id == d.task.id }
-                                if (currentIdx != idx) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.reorderTask(d.task.id, idx)
-                                }
-                            }
+                        }
+                        val nextTargetSection = hoveredSection ?: d.targetSectionId ?: (d.task.goalId ?: SECTION_UNORGANISED)
+                        if (nextTargetSection != d.targetSectionId) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                         drag = d.copy(
                             windowPos = newPos,
                             snappedDate = null,
                             snappedTime = null,
-                            isOverDrawer = true
+                            isOverDrawer = true,
+                            targetSectionId = nextTargetSection
                         )
                     } else {
                         if (isDrawerOpen && d.fromDrawer && localPos.x < (rootW - drawerPx - 24f)) {
@@ -630,7 +649,8 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                             windowPos = newPos,
                             snappedDate = nextDate,
                             snappedTime = nextTime,
-                            isOverDrawer = false
+                            isOverDrawer = false,
+                            targetSectionId = null
                         )
                     }
                 }
@@ -694,9 +714,22 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                             newTime = d.snappedTime!!
                         )
                     } else if (d.isOverDrawer) {
-                        if (!d.fromDrawer) {
-                            viewModel.updateTaskTime(d.task.id, null, null)
+                        val targetSec = d.targetSectionId ?: (d.task.goalId ?: SECTION_UNORGANISED)
+                        val targetGoalId = if (targetSec == SECTION_UNORGANISED) null else targetSec
+                        val sectionTasks = tasks.filter { it.date == null && it.goalId == targetGoalId && it.id != d.task.id }
+                        var insertIdx: Int? = null
+                        if (sectionTasks.isNotEmpty()) {
+                            for ((idx, item) in sectionTasks.withIndex()) {
+                                val b = itemBoundsMap[item.id] ?: continue
+                                val midY = (b.top + b.bottom) * 0.5f
+                                if (d.windowPos.y < midY) {
+                                    insertIdx = idx
+                                    break
+                                }
+                            }
+                            if (insertIdx == null) insertIdx = sectionTasks.size
                         }
+                        viewModel.assignTaskToGoal(d.task.id, targetGoalId, insertIdx)
                     } else if (d.snappedDate != null && d.snappedTime != null) {
                         viewModel.updateTaskTime(d.task.id, d.snappedDate, d.snappedTime)
                     } else if (!d.fromDrawer && d.originDate != null && d.originTime != null) {
@@ -860,37 +893,53 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                     // pointerInput coroutine never gets cancelled when the drawer closes mid-drag!).
                     if (isDrawerOpen || drawerProgress > 0.001f || drag?.fromDrawer == true) {
                         TaskDrawerPanel(
-                            tasks          = tasks,
-                            dragState      = drag,
-                            onCloseDrawer  = {
+                            tasks           = tasks,
+                            goals           = goals,
+                            dragState       = drag,
+                            onCloseDrawer   = {
                                 dismissKeyboard()
                                 viewModel.closeDrawer()
                             },
-                            onAddTaskModal = {
+                            onAddTaskModal  = {
                                 dismissKeyboard()
                                 activeSheetTask = Task(title = "", color = PALETTE.first())
                                 activeSheetOccurrenceDate = null
                             },
-                            onQuickAddTask = { title ->
-                                viewModel.addTask(title = title, color = PALETTE.random())
+                            onQuickAddTask  = { title ->
+                                viewModel.addTask(title = title, color = PALETTE.random(), goalId = null)
                             },
-                            onDeleteTask   = viewModel::deleteTask,
-                            onTaskTap      = {
-                                dismissKeyboard()
-                                activeSheetTask = it
-                                activeSheetOccurrenceDate = it.date
+                            onAddGoal       = { title, color ->
+                                viewModel.addGoal(title = title, color = color)
                             },
-                            onToggle       = viewModel::toggleTaskComplete,
-                            onItemBounds   = { id, rect -> itemBoundsMap[id] = rect },
-                            onMoveStart    = { task, pos ->
+                            onAddTaskToGoal = { goal, title ->
+                                viewModel.addTask(title = title, color = goal.color, goalId = goal.id)
+                            },
+                            onDeleteTask    = { taskId ->
+                                if (activeSheetTask?.id == taskId) {
+                                    activeSheetTask = null
+                                    activeSheetOccurrenceDate = null
+                                }
+                                viewModel.deleteTask(taskId)
+                            },
+                            onTaskTap       = { tapped ->
+                                if (viewModel.tasks.value.any { it.id == tapped.id }) {
+                                    dismissKeyboard()
+                                    activeSheetTask = tapped
+                                    activeSheetOccurrenceDate = tapped.date
+                                }
+                            },
+                            onToggle        = viewModel::toggleTaskComplete,
+                            onItemBounds    = { id, rect -> itemBoundsMap[id] = rect },
+                            onSectionBounds = { sectionId, rect -> sectionBoundsMap[sectionId] = rect },
+                            onMoveStart     = { task, pos ->
                                 dismissKeyboard()
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 val halfChipPx = with(density) { (HOUR_HEIGHT * task.durationMinutes / 120f).toPx() }
                                 onMoveStart(task, pos, halfChipPx, true, 0)
                             },
-                            onDragDelta    = onDragDelta,
-                            onDragEnd      = onDragEnd,
-                            modifier       = Modifier
+                            onDragDelta     = onDragDelta,
+                            onDragEnd       = onDragEnd,
+                            modifier        = Modifier
                                 .align(Alignment.CenterEnd)
                                 .graphicsLayer {
                                     translationX = (1f - drawerProgress) * drawerSlidePx
@@ -906,7 +955,10 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                     val lp = try { rootCoords?.windowToLocal(d.windowPos) ?: d.windowPos } catch (_: Exception) { d.windowPos }
                     val chipW = with(density) { 176.dp.toPx() }
                     val chipH = with(density) { 44.dp.toPx() }
-                    val evtColor = Color(d.task.color)
+                    val hoveredGoalColor = d.targetSectionId
+                        ?.takeIf { it != SECTION_UNORGANISED }
+                        ?.let { gId -> goals.find { it.id == gId }?.color }
+                    val evtColor = Color(hoveredGoalColor ?: d.task.color)
 
                     Box(
                         Modifier
@@ -963,7 +1015,7 @@ fun DoCalApp(viewModel: TaskViewModel = viewModel()) {
                     },
                     onSave           = { title, desc, color, dur, completed, repeat ->
                         if (isNew) {
-                            viewModel.addTask(title, desc, color, dur, repeat)
+                            viewModel.addTask(title, desc, color, dur, repeat, goalId = currentTask.goalId)
                         } else {
                             viewModel.updateTask(currentTask.id, title, desc, color, dur, repeat)
                             if (completed != initialCompleted) {
@@ -1197,7 +1249,17 @@ internal fun CalendarWeeklyView(
     onDragDelta: (Offset) -> Unit,
     onDragEnd: () -> Unit
 ) {
-    val today = remember { LocalDate.now() }
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    var nowTime by remember { mutableStateOf(LocalTime.now()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = LocalTime.now()
+            nowTime = now
+            today = LocalDate.now()
+            val delayMillis = ((60 - now.second) * 1000L - (now.nano / 1_000_000L)).coerceIn(1000L, 60_000L)
+            delay(delayMillis)
+        }
+    }
     val density = LocalDensity.current
     val dayWidth = baseDayWidth * zoomScale
     val viewportGridWidthPx = with(density) { (baseDayWidth * 7f).toPx() }
@@ -1518,7 +1580,6 @@ internal fun CalendarWeeklyView(
 
                 // Right Clipped Viewport containing the Free-Scrolling Day Grid + Scheduled Events
                 val todayIdx = ChronoUnit.DAYS.between(renderStart, today).toInt()
-                val nowTime = remember { LocalTime.now() }
                 Box(
                     Modifier
                         .weight(1f)
@@ -2258,22 +2319,82 @@ private fun CalendarEventChip(
 @Composable
 internal fun TaskDrawerPanel(
     tasks: List<Task>,
+    goals: List<Goal>,
     dragState: DragState?,
     onCloseDrawer: () -> Unit,
     onAddTaskModal: () -> Unit,
     onQuickAddTask: (String) -> Unit,
+    onAddGoal: (String, Long) -> Unit,
+    onAddTaskToGoal: (Goal, String) -> Unit,
     onDeleteTask: (String) -> Unit,
     onTaskTap: (Task) -> Unit,
     onToggle: (String) -> Unit,
     onItemBounds: (String, Rect) -> Unit,
+    onSectionBounds: (String, Rect) -> Unit,
     onMoveStart: (Task, Offset) -> Unit,
     onDragDelta: (Offset) -> Unit,
     onDragEnd: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var quickAddText by remember { mutableStateOf("") }
-    val unscheduled  = remember(tasks) { tasks.filter { it.date == null } }
+    var quickAddText    by remember { mutableStateOf("") }
+    var isAddingGoal    by remember { mutableStateOf(false) }
+    var newGoalTitle    by remember { mutableStateOf("") }
+    var newGoalColor    by remember { mutableLongStateOf(PALETTE.first()) }
+    var addingToGoalId  by remember { mutableStateOf<String?>(null) }
+    var goalTaskText    by remember { mutableStateOf("") }
+
+    val goalFocusRequester     = remember { FocusRequester() }
+    val goalTaskFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(isAddingGoal) {
+        if (isAddingGoal) {
+            runCatching { goalFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(addingToGoalId) {
+        if (addingToGoalId != null) {
+            runCatching { goalTaskFocusRequester.requestFocus() }
+        }
+    }
+
+    val goalIdSet = remember(goals) { goals.map { it.id }.toHashSet() }
+    val unscheduled = remember(tasks) { tasks.filter { it.date == null } }
+    val unorganisedTasks = remember(unscheduled, goalIdSet) {
+        unscheduled.filter { it.goalId == null || it.goalId !in goalIdSet }
+    }
     val drawerScroll = rememberScrollState()
+    val density = LocalDensity.current
+    var drawerListBounds by remember { mutableStateOf<Rect?>(null) }
+
+    val isDraggingInDrawer = dragState?.mode == DragMode.MOVE && dragState.isOverDrawer
+    LaunchedEffect(isDraggingInDrawer) {
+        if (isDraggingInDrawer) {
+            val edgeZonePx = with(density) { 44.dp.toPx() }
+            val maxSpeedPx = with(density) { 9.dp.toPx() }
+            while (true) {
+                delay(24)
+                val current = dragState ?: break
+                if (!current.isOverDrawer) break
+                val bounds = drawerListBounds ?: continue
+                val wy = current.windowPos.y
+                if (wy in bounds.top..(bounds.top + edgeZonePx) && drawerScroll.value > 0) {
+                    val ratio = 1f - ((wy - bounds.top) / edgeZonePx).coerceIn(0f, 1f)
+                    drawerScroll.scrollBy(-maxSpeedPx * ratio)
+                } else if (wy in (bounds.bottom - edgeZonePx)..bounds.bottom && drawerScroll.value < drawerScroll.maxValue) {
+                    val ratio = 1f - ((bounds.bottom - wy) / edgeZonePx).coerceIn(0f, 1f)
+                    drawerScroll.scrollBy(maxSpeedPx * ratio)
+                }
+            }
+        }
+    }
+
+    val quickAddTextStyle = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        color = TextPrimary,
+        platformStyle = PlatformTextStyle(includeFontPadding = false)
+    )
 
     Surface(
         modifier = modifier
@@ -2313,13 +2434,7 @@ internal fun TaskDrawerPanel(
                 }
             }
 
-            // ── Minimal Quick-Add Input ─────────────────────────────────────
-            val quickAddTextStyle = TextStyle(
-                fontSize = 14.sp,
-                lineHeight = 18.sp,
-                color = TextPrimary,
-                platformStyle = PlatformTextStyle(includeFontPadding = false)
-            )
+            // ── Minimal Quick-Add Input (adds to Unorganised by default) ────
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -2383,45 +2498,434 @@ internal fun TaskDrawerPanel(
                 }
             }
 
+            // ── Goal Adder just below the quick add task bar (only a plus icon when collapsed) ──
+            if (!isAddingGoal) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 3.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BgSurface, RoundedCornerShape(10.dp))
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                        .clickable {
+                            newGoalTitle = ""
+                            newGoalColor = PALETTE.first()
+                            isAddingGoal = true
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    PlusIcon(tint = BrandPrimary, modifier = Modifier.size(16.dp))
+                }
+            } else {
+                val selectedGoalColor = Color(newGoalColor)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp)
+                        .background(BgSurface, RoundedCornerShape(12.dp))
+                        .border(1.2.dp, selectedGoalColor.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(10.dp)
+                                .background(selectedGoalColor, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        BasicTextField(
+                            value = newGoalTitle,
+                            onValueChange = { newGoalTitle = it },
+                            singleLine = true,
+                            textStyle = quickAddTextStyle,
+                            cursorBrush = SolidColor(selectedGoalColor),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    if (newGoalTitle.isNotBlank()) {
+                                        onAddGoal(newGoalTitle.trim(), newGoalColor)
+                                        newGoalTitle = ""
+                                        isAddingGoal = false
+                                    }
+                                }
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(goalFocusRequester),
+                            decorationBox = { inner ->
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (newGoalTitle.isEmpty()) {
+                                        Text(
+                                            text = "Goal title…",
+                                            style = quickAddTextStyle.copy(color = TextMuted)
+                                        )
+                                    }
+                                    inner()
+                                }
+                            }
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    isAddingGoal = false
+                                    newGoalTitle = ""
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CloseIcon(tint = TextSecondary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+
+                    Spacer(Modifier.height(9.dp))
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PALETTE.forEach { c ->
+                                val isSelected = c == newGoalColor
+                                Box(
+                                    Modifier
+                                        .size(19.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c), CircleShape)
+                                        .then(
+                                            if (isSelected) Modifier.border(2.dp, TextPrimary, CircleShape)
+                                            else Modifier
+                                        )
+                                        .clickable { newGoalColor = c }
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        Box(
+                            Modifier
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (newGoalTitle.isNotBlank()) selectedGoalColor
+                                    else selectedGoalColor.copy(alpha = 0.4f)
+                                )
+                                .clickable(enabled = newGoalTitle.isNotBlank()) {
+                                    onAddGoal(newGoalTitle.trim(), newGoalColor)
+                                    newGoalTitle = ""
+                                    isAddingGoal = false
+                                }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Add",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(6.dp))
             HorizontalDivider(color = BorderSubtle)
 
-            // ── Task List (Direct Column + verticalScroll -> zero LazyColumn subcomposition lag) ──
-            if (unscheduled.isEmpty()) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "No unscheduled tasks",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TextMuted
-                    )
-                }
-            } else {
+            // ── Scrollable Sections: Unorganised at Top + Goal Sections Below ──
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { drawerListBounds = it.boundsInWindow() }
+                    .verticalScroll(drawerScroll)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                // 1. Unorganised Section (Always at the top)
+                val isOverUnorganised = isDraggingInDrawer && dragState?.targetSectionId == SECTION_UNORGANISED
+                var lastUnorgBounds by remember { mutableStateOf<Rect?>(null) }
+
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(drawerScroll)
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .fillMaxWidth()
+                        .onGloballyPositioned {
+                            val b = it.boundsInWindow()
+                            if (b != lastUnorgBounds) {
+                                lastUnorgBounds = b
+                                onSectionBounds(SECTION_UNORGANISED, b)
+                            }
+                        }
                 ) {
-                    unscheduled.forEach { task ->
-                        key(task.id) {
-                            DrawerTaskCard(
-                                task        = task,
-                                isDragging  = dragState?.task?.id == task.id,
-                                onTap       = { onTaskTap(task) },
-                                onDelete    = { onDeleteTask(task.id) },
-                                onToggle    = { onToggle(task.id) },
-                                onBounds    = { rect -> onItemBounds(task.id, rect) },
-                                onMoveStart = onMoveStart,
-                                onDragDelta = onDragDelta,
-                                onDragEnd   = onDragEnd
+                    // Unorganised box label
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (isOverUnorganised) BrandLight else Color(0xFFF1F5F9),
+                                RoundedCornerShape(10.dp)
                             )
+                            .border(
+                                width = if (isOverUnorganised) 1.6.dp else 1.dp,
+                                color = if (isOverUnorganised) BrandPrimary else BorderSubtle,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(TextSecondary, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Unorganised",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (unorganisedTasks.isNotEmpty()) {
+                            Text(
+                                text = unorganisedTasks.size.toString(),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    if (unorganisedTasks.isEmpty()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No unorganised tasks",
+                                fontSize = 11.5.sp,
+                                color = TextMuted
+                            )
+                        }
+                    } else {
+                        unorganisedTasks.forEach { task ->
+                            key(task.id) {
+                                DrawerTaskCard(
+                                    task        = task,
+                                    isDragging  = dragState?.task?.id == task.id,
+                                    onTap       = { onTaskTap(task) },
+                                    onDelete    = { onDeleteTask(task.id) },
+                                    onToggle    = { onToggle(task.id) },
+                                    onBounds    = { rect -> onItemBounds(task.id, rect) },
+                                    onMoveStart = onMoveStart,
+                                    onDragDelta = onDragDelta,
+                                    onDragEnd   = onDragEnd
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Goal Sections
+                goals.forEach { goal ->
+                    key(goal.id) {
+                        val goalColor = Color(goal.color)
+                        val goalTasks = remember(unscheduled, goal.id) {
+                            unscheduled.filter { it.goalId == goal.id }
+                        }
+                        val isOverGoal = isDraggingInDrawer && dragState?.targetSectionId == goal.id
+                        var lastGoalBounds by remember { mutableStateOf<Rect?>(null) }
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned {
+                                    val b = it.boundsInWindow()
+                                    if (b != lastGoalBounds) {
+                                        lastGoalBounds = b
+                                        onSectionBounds(goal.id, b)
+                                    }
+                                }
+                        ) {
+                            // Goal box label with a plus button on the right
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        goalColor.copy(alpha = if (isOverGoal) 0.22f else 0.11f),
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .border(
+                                        width = if (isOverGoal) 1.8.dp else 1.dp,
+                                        color = goalColor.copy(alpha = if (isOverGoal) 0.95f else 0.42f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(9.dp)
+                                        .background(goalColor, CircleShape)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = goal.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (goalTasks.isNotEmpty()) {
+                                    Text(
+                                        text = goalTasks.size.toString(),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = goalColor,
+                                        modifier = Modifier.padding(end = 6.dp)
+                                    )
+                                }
+                                // Plus button on the right of each goal box label to add task directly to that goal
+                                Box(
+                                    Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(goalColor.copy(alpha = 0.16f), RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            if (addingToGoalId == goal.id) {
+                                                if (goalTaskText.isNotBlank()) {
+                                                    onAddTaskToGoal(goal, goalTaskText.trim())
+                                                    goalTaskText = ""
+                                                } else {
+                                                    addingToGoalId = null
+                                                }
+                                            } else {
+                                                goalTaskText = ""
+                                                addingToGoalId = goal.id
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    PlusIcon(tint = goalColor, modifier = Modifier.size(14.dp))
+                                }
+                            }
+
+                            // Inline quick-add task directly to this goal when + is tapped
+                            if (addingToGoalId == goal.id) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(38.dp)
+                                        .background(BgSurface, RoundedCornerShape(10.dp))
+                                        .border(1.2.dp, goalColor.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    BasicTextField(
+                                        value = goalTaskText,
+                                        onValueChange = { goalTaskText = it },
+                                        singleLine = true,
+                                        textStyle = quickAddTextStyle.copy(fontSize = 13.sp),
+                                        cursorBrush = SolidColor(goalColor),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = {
+                                                if (goalTaskText.isNotBlank()) {
+                                                    onAddTaskToGoal(goal, goalTaskText.trim())
+                                                    goalTaskText = ""
+                                                    addingToGoalId = null
+                                                }
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .focusRequester(goalTaskFocusRequester),
+                                        decorationBox = { inner ->
+                                            Box(
+                                                contentAlignment = Alignment.CenterStart,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                if (goalTaskText.isEmpty()) {
+                                                    Text(
+                                                        text = "Add task to ${goal.title}…",
+                                                        style = quickAddTextStyle.copy(fontSize = 13.sp, color = TextMuted),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        }
+                                    )
+                                    if (goalTaskText.isNotBlank()) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Box(
+                                            Modifier
+                                                .size(22.dp)
+                                                .background(goalColor, CircleShape)
+                                                .clickable {
+                                                    onAddTaskToGoal(goal, goalTaskText.trim())
+                                                    goalTaskText = ""
+                                                    addingToGoalId = null
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            PlusIcon(tint = Color.White, modifier = Modifier.size(12.dp))
+                                        }
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Box(
+                                        Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                goalTaskText = ""
+                                                addingToGoalId = null
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CloseIcon(tint = TextSecondary, modifier = Modifier.size(11.dp))
+                                    }
+                                }
+                            }
+
+                            goalTasks.forEach { task ->
+                                key(task.id) {
+                                    DrawerTaskCard(
+                                        task        = task,
+                                        isDragging  = dragState?.task?.id == task.id,
+                                        onTap       = { onTaskTap(task) },
+                                        onDelete    = { onDeleteTask(task.id) },
+                                        onToggle    = { onToggle(task.id) },
+                                        onBounds    = { rect -> onItemBounds(task.id, rect) },
+                                        onMoveStart = onMoveStart,
+                                        onDragDelta = onDragDelta,
+                                        onDragEnd   = onDragEnd
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -2474,7 +2978,7 @@ private fun DrawerTaskCard(
             }
             .pointerInput(task.id) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = true)
                     val downPos = down.position
                     val holdSlop = viewConfiguration.touchSlop * 1.4f
                     var latestPos = downPos
@@ -2483,7 +2987,11 @@ private fun DrawerTaskCard(
                     val releasedOrMovedEarly = withTimeoutOrNull(HOLD_DURATION_MS) {
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull false
+                            if (change.isConsumed) {
+                                exceededSlopBeforeHold = true
+                                return@withTimeoutOrNull false
+                            }
                             if (!change.pressed) {
                                 change.consume()
                                 return@withTimeoutOrNull true
@@ -2612,7 +3120,7 @@ private fun MinimalTaskSheet(
     val sheetState  = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var title       by remember(task.id) { mutableStateOf(task.title) }
     var desc        by remember(task.id) { mutableStateOf(task.description) }
-    var color       by remember(task.id) { mutableLongStateOf(task.color) }
+    var color       by remember(task.id, task.color) { mutableLongStateOf(task.color) }
     var duration    by remember(task.id) { mutableIntStateOf(task.durationMinutes) }
     var isCompleted by remember(task.id) { mutableStateOf(initialCompleted) }
     var repeat      by remember(task.id) { mutableStateOf(task.repeat) }
