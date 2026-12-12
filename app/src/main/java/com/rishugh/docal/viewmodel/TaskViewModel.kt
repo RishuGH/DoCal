@@ -60,13 +60,38 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
         return goal
     }
 
+    fun updateGoal(goalId: String, title: String, color: Long) {
+        val trimmed = title.trim()
+        if (trimmed.isBlank()) return
+        val updatedGoals = _goals.value.map {
+            if (it.id == goalId) it.copy(title = trimmed, color = color) else it
+        }
+        _goals.value = updatedGoals
+        repository.saveGoals(updatedGoals)
+        val updatedTasks = _tasks.value.map {
+            if (it.goalId == goalId) it.copy(color = color) else it
+        }
+        _tasks.value = updatedTasks
+        repository.saveTasks(updatedTasks)
+    }
+
+    fun reorderGoal(goalId: String, toIndex: Int) {
+        val currentGoals = _goals.value.toMutableList()
+        val fromIndex = currentGoals.indexOfFirst { it.id == goalId }
+        if (fromIndex < 0) return
+        val safeToIndex = toIndex.coerceIn(0, (currentGoals.size - 1).coerceAtLeast(0))
+        if (fromIndex == safeToIndex) return
+        val moved = currentGoals.removeAt(fromIndex)
+        currentGoals.add(safeToIndex, moved)
+        _goals.value = currentGoals
+        repository.saveGoals(currentGoals)
+    }
+
     fun deleteGoal(goalId: String) {
         val updatedGoals = _goals.value.filterNot { it.id == goalId }
         _goals.value = updatedGoals
         repository.saveGoals(updatedGoals)
-        val updatedTasks = _tasks.value.map {
-            if (it.goalId == goalId) it.copy(goalId = null) else it
-        }
+        val updatedTasks = _tasks.value.filterNot { it.goalId == goalId }
         _tasks.value = updatedTasks
         repository.saveTasks(updatedTasks)
     }
@@ -74,7 +99,7 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
     fun addTask(
         title: String,
         description: String = "",
-        color: Long = 0xFF4285F4,
+        color: Long = 0xFF64748BL,
         durationMinutes: Int = 15,
         repeat: RepeatRule = RepeatRule.Never,
         goalId: String? = null
@@ -112,6 +137,31 @@ class TaskViewModel(application: Application? = null) : AndroidViewModel(applica
                 color = color,
                 durationMinutes = durationMinutes,
                 repeat = repeat,
+                // Editing the repeat rule renews a previously truncated series.
+                repeatUntil = if (repeat == it.repeat) it.repeatUntil else null
+            ) else it
+        }
+        _tasks.value = updated
+        repository.saveTasks(updated)
+    }
+
+    fun updateTask(
+        taskId: String,
+        title: String,
+        description: String,
+        color: Long,
+        durationMinutes: Int,
+        repeat: RepeatRule,
+        goalId: String?
+    ) {
+        val updated = _tasks.value.map {
+            if (it.id == taskId) it.copy(
+                title = title,
+                description = description,
+                color = color,
+                durationMinutes = durationMinutes,
+                repeat = repeat,
+                goalId = goalId,
                 // Editing the repeat rule renews a previously truncated series.
                 repeatUntil = if (repeat == it.repeat) it.repeatUntil else null
             ) else it

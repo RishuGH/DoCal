@@ -20,7 +20,7 @@ data class Task(
     val date: LocalDate? = null,
     val time: LocalTime? = null,
     val durationMinutes: Int = 15,
-    val color: Long = 0xFF4285F4,  // Google Blue default
+    val color: Long = 0xFF64748BL,  // Slate Gray default for unorganised tasks
     val goalId: String? = null,
     val isCompleted: Boolean = false,
     val repeat: RepeatRule = RepeatRule.Never,

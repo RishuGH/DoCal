@@ -224,4 +224,53 @@ class ExampleUnitTest {
         assertEquals(fitnessGoal.id, directGoalTask.goalId)
         assertEquals(fitnessGoal.color, directGoalTask.color)
     }
+
+    @Test
+    fun viewModel_updateTask_withGoalId_updatesTaskGoal() {
+        val vm = TaskViewModel(null)
+        val goal = vm.addGoal(title = "Health", color = 0xFF10B981L)!!
+
+        vm.addTask(title = "Hydrate")
+        val task = vm.tasks.value.first { it.title == "Hydrate" }
+        assertNull(task.goalId)
+
+        // Update task with goalId
+        vm.updateTask(
+            taskId = task.id,
+            title = task.title,
+            description = task.description,
+            color = goal.color,
+            durationMinutes = task.durationMinutes,
+            repeat = task.repeat,
+            goalId = goal.id
+        )
+
+        val updated = vm.tasks.value.first { it.id == task.id }
+        assertEquals(goal.id, updated.goalId)
+        assertEquals(goal.color, updated.color)
+    }
+
+    @Test
+    fun viewModel_updateTask_withoutGoalId_preservesExistingGoal() {
+        val vm = TaskViewModel(null)
+        val goal = vm.addGoal(title = "Work", color = 0xFF4F46E5L)!!
+
+        vm.addTask(title = "Code Review", goalId = goal.id)
+        val task = vm.tasks.value.first { it.title == "Code Review" }
+        assertEquals(goal.id, task.goalId)
+
+        // Update task without passing goalId
+        vm.updateTask(
+            taskId = task.id,
+            title = "Code Review Updated",
+            description = task.description,
+            color = task.color,
+            durationMinutes = task.durationMinutes,
+            repeat = task.repeat
+        )
+
+        val updated = vm.tasks.value.first { it.id == task.id }
+        assertEquals("Code Review Updated", updated.title)
+        assertEquals(goal.id, updated.goalId) // Must NOT be reset to null!
+    }
 }
